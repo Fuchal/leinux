@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 const APP_ID: &str = "io.github.asabalazy.leinux";
 
+gpui_kit::actions!(leinux_ui, [OpenSettings, CloseWindow, Quit]);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BusyOp {
     Starting,
@@ -135,6 +137,7 @@ struct AppView {
     token_input: Entity<InputState>,
     dns_input: Entity<InputState>,
     region_query: String,
+    focus_handle: FocusHandle,
 
     page: Page,
     busy: Option<(BusyOp, String)>,
@@ -361,6 +364,12 @@ impl AppView {
                 }
             },
         );
+        cx.observe_window_appearance(window, |_this, window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+        })
+        .detach();
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             let mut tick = 0u64;
@@ -411,6 +420,7 @@ impl AppView {
             token_input,
             dns_input,
             region_query: String::new(),
+            focus_handle,
             page: Page::Main,
             busy: None,
             started_at: None,
@@ -603,13 +613,21 @@ impl AppView {
         self.region_search
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.page = Page::Regions;
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
-    fn select_region(&mut self, area: &str, name: &str, cx: &mut Context<Self>) {
+    fn select_region(
+        &mut self,
+        area: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_area = area.to_string();
         let switch = self.snap.is_accelerating && self.snap.active_area != area;
         self.page = Page::Main;
+        self.focus_handle.focus(window, cx);
         self.send(
             WorkerTask::post("/api/account/save-token", json!({"last_area": area}), 3000).no_snap(),
         );
@@ -730,8 +748,9 @@ impl AppView {
                                 .ghost()
                                 .icon(IconName::ArrowLeft)
                                 .tooltip("返回")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.page = Page::Main;
+                                    this.focus_handle.focus(window, cx);
                                     cx.notify();
                                 })),
                         )
@@ -764,8 +783,9 @@ impl AppView {
                         .ghost()
                         .icon(IconName::Settings)
                         .tooltip("首选项")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.page = Page::Settings;
+                            this.focus_handle.focus(window, cx);
                             cx.notify();
                         })),
                 )
@@ -884,12 +904,20 @@ impl AppView {
             )
             .child(
                 div()
+                    .id("hero-title")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_value(title.clone())
                     .text_2xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
             .child(
                 div()
+                    .id("hero-subtitle")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_value(sub.clone())
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(sub),
@@ -908,6 +936,10 @@ impl AppView {
         section_card(cx).child(
             h_flex()
                 .id("open-regions")
+                .test_support()
+                .role(Role::Button)
+                .aria_label(format!("加速区服：{name}"))
+                .aria_description(sub.clone())
                 .w_full()
                 .gap(px(12.))
                 .p(px(2.))
@@ -1170,16 +1202,26 @@ impl AppView {
                     let selected = p.area == self.selected_area;
                     let area = p.area.clone();
                     let name = p.name.clone();
+                    let a11y_label = format!(
+                        "{}，{}，{} 个节点",
+                        p.name,
+                        p.area.to_uppercase(),
+                        p.node_count
+                    );
                     let mut row = h_flex()
                         .id(format!("region-{}", p.area))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(a11y_label)
+                        .aria_selected(selected)
                         .w_full()
                         .px(px(14.))
                         .py(px(10.))
                         .gap(px(12.))
                         .cursor_pointer()
                         .hover(|style| style.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_region(&area, &name, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_region(&area, &name, window, cx);
                         }))
                         .child(
                             v_flex()
@@ -1249,11 +1291,14 @@ impl AppView {
             .child(
                 div().flex_none().px(px(20.)).pt(px(14.)).pb(px(6.)).child(
                     div().w_full().max_w(px(560.)).mx_auto().child(
-                        Input::new(&self.region_search).cleanable(true).prefix(
-                            Icon::new(IconName::Search)
-                                .size(px(16.))
-                                .text_color(cx.theme().muted_foreground),
-                        ),
+                        Input::new(&self.region_search)
+                            .cleanable(true)
+                            .aria_label("搜索区服")
+                            .prefix(
+                                Icon::new(IconName::Search)
+                                    .size(px(16.))
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
                     ),
                 ),
             )
@@ -1332,9 +1377,12 @@ impl AppView {
                 h_flex()
                     .gap(px(8.))
                     .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.token_input).cleanable(true).mask_toggle()),
+                        div().flex_1().child(
+                            Input::new(&self.token_input)
+                                .cleanable(true)
+                                .mask_toggle()
+                                .aria_label("手动填入 Token"),
+                        ),
                     )
                     .child(
                         Button::new("apply-token")
@@ -1351,6 +1399,7 @@ impl AppView {
             "关机或停止服务时同样生效",
             Switch::new("auto-pause")
                 .checked(auto_pause)
+                .accessibility_label("停止加速时暂停时长")
                 .on_change(cx.listener(|this, checked, _, cx| {
                     this.account.auto_pause_on_stop = *checked;
                     this.send(
@@ -1387,9 +1436,11 @@ impl AppView {
                     h_flex()
                         .gap(px(8.))
                         .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.dns_input).cleanable(true)),
+                            div().flex_1().child(
+                                Input::new(&self.dns_input)
+                                    .cleanable(true)
+                                    .aria_label("直连 DNS"),
+                            ),
                         )
                         .child(Button::new("apply-dns").label("应用").on_click(
                             cx.listener(|this, _, window, cx| this.apply_dns(window, cx)),
@@ -1510,6 +1561,17 @@ impl Render for AppView {
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.page = Page::Settings;
+                cx.notify();
+            }))
+            .on_action(|_: &CloseWindow, window, _| {
+                window.remove_window();
+            })
+            .on_action(|_: &Quit, _, cx| {
+                cx.quit();
+            })
             .child(self.render_header(cx))
             .child(match self.page {
                 Page::Main => self.render_main(cx).into_any_element(),
@@ -1534,6 +1596,18 @@ pub fn run_gui() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            cx.bind_keys([
+                KeyBinding::new("ctrl-,", OpenSettings, None),
+                KeyBinding::new("ctrl-w", CloseWindow, None),
+                KeyBinding::new("ctrl-q", Quit, None),
+            ]);
+            cx.on_action(|_: &CloseWindow, cx| {
+                if let Some(window) = cx.active_window() {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+            cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
