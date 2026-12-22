@@ -2,7 +2,8 @@ polkit.addRule(function(action, subject) {
     if (action.id == "org.freedesktop.systemd1.manage-units" &&
         (action.lookup("unit") == "leinux-core.service" ||
          action.lookup("unit") == "leinux.service") &&
-        subject.active && subject.local && subject.isInGroup("wheel")) {
+        subject.active && subject.local &&
+        (subject.isInGroup("wheel") || subject.isInGroup("sudo"))) {
         return polkit.Result.YES;
     }
 });

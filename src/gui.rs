@@ -90,13 +90,13 @@ impl GuiState {
 #[derive(Clone)]
 struct SpinButton {
     btn: gtk::Button,
-    spinner: adw::Spinner,
+    spinner: gtk::Spinner,
     label: gtk::Label,
 }
 
 impl SpinButton {
     fn new(text: &str) -> Self {
-        let spinner = adw::Spinner::new();
+        let spinner = gtk::Spinner::new();
         spinner.set_visible(false);
         let label = gtk::Label::new(Some(text));
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -109,6 +109,7 @@ impl SpinButton {
 
     fn set_state(&self, spinning: bool, text: &str, sensitive: bool) {
         self.spinner.set_visible(spinning);
+        self.spinner.set_spinning(spinning);
         self.label.set_text(text);
         self.btn.set_sensitive(sensitive && !spinning);
     }
