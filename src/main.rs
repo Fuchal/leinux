@@ -27,8 +27,8 @@ pub const DAEMON_SERVICE: &str = "leinux.service";
 pub const SERVICES: [&str; 2] = [CORE_SERVICE, DAEMON_SERVICE];
 
 pub fn load_host_port() -> (String, u16) {
-    let mut host = env::var("LEINUX_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let mut port = env::var("LEINUX_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8088);
+    let mut host = "127.0.0.1".to_string();
+    let mut port = 8088u16;
     if let Ok(content) = fs::read_to_string(CONF_FILE) {
         for (k, v) in content.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|l| l.split_once('=')) {
             let val = v.trim().trim_matches(['\'', '"']);
@@ -38,6 +38,12 @@ pub fn load_host_port() -> (String, u16) {
                 _ => {}
             }
         }
+    }
+    if let Ok(h) = env::var("LEINUX_HOST") {
+        if !h.trim().is_empty() { host = h.trim().to_string(); }
+    }
+    if let Some(p) = env::var("LEINUX_PORT").ok().and_then(|s| s.trim().parse::<u16>().ok()) {
+        port = p;
     }
     (host, port)
 }

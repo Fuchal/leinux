@@ -19,6 +19,7 @@ Beyond one-click global acceleration, Leinux integrates directly with Steam Laun
 ## ✨ Features
 
 - 🪶 **Native GPU-rendered experience** — rendered natively with GPUI (`gpui-kit` + `gpui-component`). No Electron. No WebView shell.
+- 🎯 **Global or per-app acceleration** — choose "accelerate selected apps only" in the GPUI console and maintain a list of process names, executable names, or command-line keywords. Matching process trees enter the `leinux-games` cgroup and use the tunnel while other apps stay direct; global mode remains available.
 - 🎮 **Steam & CLI process isolation** — add `lgd %command%` to Steam Launch Options (or run any command via `lgd [-a area] <cmd...>`) to route only the target process tree (including Proton/Wine child processes) via kernel `cgroup v2`, with zero memory injection or anti-cheat risk.
 - ⏱️ **Automatic time management** — resumes official Leigod account hours on launch and automatically tears down the tunnel and pauses hours on game exit, manual stop, or system shutdown (`SIGTERM`).
 - 🌐 **Dual-engine popup login** — one-click login popup compatible with both Chromium-based and Firefox-based browsers (including Flatpak editions), performing bare-metal device binding and automatic token renewal without the mobile app.

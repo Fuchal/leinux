@@ -48,6 +48,7 @@ impl Default for ActiveAccState {
 
 fn default_true() -> bool { true }
 fn default_catalog() -> i64 { 2 }
+fn default_global_scope() -> String { "global".into() }
 
 pub fn deserialize_conf_value<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     match Value::deserialize(d)? {
@@ -68,6 +69,10 @@ pub struct AccountConfig {
     pub auto_pause_on_stop: bool,
     pub custom_dns: String,
     pub last_area: String,
+    #[serde(default = "default_global_scope")]
+    pub accel_scope: String,
+    #[serde(default)]
+    pub accelerated_apps: Vec<String>,
 }
 
 impl Default for AccountConfig {
@@ -76,8 +81,18 @@ impl Default for AccountConfig {
             account_token: String::new(), p_token: String::new(), user_id: String::new(),
             app_id: String::new(), req_channel: String::new(), auto_pause_on_stop: true,
             custom_dns: String::new(), last_area: String::new(),
+            accel_scope: default_global_scope(), accelerated_apps: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunningApp {
+    pub name: String,
+    pub cmdline: String,
+    pub pids: Vec<u32>,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,6 +146,8 @@ pub struct DaemonSnapshot {
     pub udp_6066: String,
     pub version: String,
     pub is_accelerating: bool,
+    #[serde(default)]
+    pub accel_scope: String,
     pub scoped_procs: usize,
     pub active_area: String,
     pub active_node: String,

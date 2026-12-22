@@ -1,7 +1,7 @@
-use crate::types::{IniValues, LEIGOD_DIR};
+use crate::types::{IniValues, RunningApp, LEIGOD_DIR};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -14,7 +14,15 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const BYPASS_DNS_KEYWORDS: [&str; 9] = [
-    "google", "gstatic", "youtube", "1e100", "ggpht", "anthropic", "claude", "openai", "github",
+    "google",
+    "gstatic",
+    "youtube",
+    "1e100",
+    "ggpht",
+    "anthropic",
+    "claude",
+    "openai",
+    "github",
 ];
 const GAME_CGROUP_NAME: &str = "leinux-games";
 const GAME_CGROUP_DIR: &str = "/sys/fs/cgroup/leinux-games";
@@ -22,6 +30,7 @@ const TUN_TARGET_MTU: u32 = 1380;
 
 static STOP_ENFORCED: AtomicBool = AtomicBool::new(false);
 static SCOPED_MODE: AtomicBool = AtomicBool::new(false);
+static APP_MODE: AtomicBool = AtomicBool::new(false);
 static FW_VERIFIED_CLEAN: AtomicBool = AtomicBool::new(false);
 static CACHED_PLUGIN_PID: AtomicU32 = AtomicU32::new(0);
 
@@ -37,9 +46,12 @@ lazy_mutex!(gw_cache, (Option<Instant>, String), (None, String::new()));
 lazy_mutex!(scoped_roots, BTreeSet<u32>, BTreeSet::new());
 lazy_mutex!(original_cgroups, HashMap<u32, String>, HashMap::new());
 lazy_mutex!(last_fw_check, Option<Instant>, None);
+lazy_mutex!(app_rules, Vec<String>, Vec::new());
 
 pub fn file_sig(path: &Path) -> (u64, u64) {
-    fs::metadata(path).map(|m| (m.mtime_nsec() as u64, m.len())).unwrap_or((0, 0))
+    fs::metadata(path)
+        .map(|m| (m.mtime_nsec() as u64, m.len()))
+        .unwrap_or((0, 0))
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -59,10 +71,15 @@ pub fn is_scoped_mode() -> bool {
     SCOPED_MODE.load(Ordering::SeqCst)
 }
 
+pub fn is_app_mode() -> bool {
+    APP_MODE.load(Ordering::SeqCst)
+}
+
 pub fn set_scoped_mode(scoped: bool) {
     SCOPED_MODE.store(scoped, Ordering::SeqCst);
     FW_VERIFIED_CLEAN.store(false, Ordering::SeqCst);
     if !scoped {
+        APP_MODE.store(false, Ordering::SeqCst);
         if let Ok(mut roots) = scoped_roots().lock() {
             roots.clear();
         }
@@ -72,6 +89,13 @@ pub fn set_scoped_mode(scoped: bool) {
         if let Ok(mut map) = original_cgroups().lock() {
             map.retain(|&p, _| pid_alive(p));
         }
+    }
+}
+
+pub fn set_app_mode(enabled: bool, rules: Vec<String>) {
+    APP_MODE.store(enabled, Ordering::SeqCst);
+    if let Ok(mut guard) = app_rules().lock() {
+        *guard = normalize_app_rules(&rules);
     }
 }
 
@@ -101,27 +125,45 @@ fn move_pid_to_game_cgroup(pid: u32) -> Result<(), String> {
     if !pid_alive(pid) {
         return Err(format!("目标进程 {pid} 不存在"));
     }
-    fs::create_dir_all(GAME_CGROUP_DIR).map_err(|e| format!("无法创建游戏 cgroup ({GAME_CGROUP_DIR}): {e}"))?;
-    if let Some(orig) = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok().and_then(|s| parse_cgroup_v2_path(&s)) {
+    fs::create_dir_all(GAME_CGROUP_DIR)
+        .map_err(|e| format!("无法创建游戏 cgroup ({GAME_CGROUP_DIR}): {e}"))?;
+    if let Some(orig) = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .and_then(|s| parse_cgroup_v2_path(&s))
+    {
         if let Ok(mut map) = original_cgroups().lock() {
             map.entry(pid).or_insert(orig);
         }
     }
-    fs::write(Path::new(GAME_CGROUP_DIR).join("cgroup.procs"), format!("{pid}\n"))
-        .map_err(|e| format!("无法将进程 {pid} 移入游戏 cgroup: {e}"))
+    fs::write(
+        Path::new(GAME_CGROUP_DIR).join("cgroup.procs"),
+        format!("{pid}\n"),
+    )
+    .map_err(|e| format!("无法将进程 {pid} 移入游戏 cgroup: {e}"))
 }
 
 fn restore_pid_cgroup(pid: u32) {
-    let orig = original_cgroups().lock().ok().and_then(|mut m| m.remove(&pid));
+    let orig = original_cgroups()
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&pid));
     if !pid_alive(pid) {
         return;
     }
-    let mut targets: Vec<PathBuf> = orig.into_iter().map(|rel| Path::new("/sys/fs/cgroup").join(rel).join("cgroup.procs")).collect();
+    let mut targets: Vec<PathBuf> = orig
+        .into_iter()
+        .map(|rel| Path::new("/sys/fs/cgroup").join(rel).join("cgroup.procs"))
+        .collect();
     if let Ok(meta) = fs::metadata(format!("/proc/{pid}")) {
-        targets.push(PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{}.slice/cgroup.procs", meta.uid())));
+        targets.push(PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{}.slice/cgroup.procs",
+            meta.uid()
+        )));
         targets.push(PathBuf::from("/sys/fs/cgroup/user.slice/cgroup.procs"));
     }
-    let _ = targets.into_iter().find(|p| p.exists() && fs::write(p, format!("{pid}\n")).is_ok());
+    let _ = targets
+        .into_iter()
+        .find(|p| p.exists() && fs::write(p, format!("{pid}\n")).is_ok());
 }
 
 pub fn attach_pid_to_game_cgroup(pid: u32) -> Result<(), String> {
@@ -144,16 +186,7 @@ fn sync_descendants_to_game_cgroup() {
     if seeds.is_empty() {
         return;
     }
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
-        if let Some(ppid) = stat.rsplit_once(')').and_then(|(_, a)| a.split_whitespace().nth(1)?.parse::<u32>().ok()) {
-            if ppid > 1 {
-                children.entry(ppid).or_default().push(pid);
-            }
-        }
-    }
+    let children = proc_children_map();
     let (mut visited, mut stack) = (seeds.clone(), seeds.into_iter().collect::<Vec<_>>());
     while let Some(cur) = stack.pop() {
         for &k in children.get(&cur).into_iter().flatten() {
@@ -171,7 +204,298 @@ pub fn count_game_cgroup_procs(exclude_pid: Option<u32>) -> usize {
     if is_scoped_mode() {
         sync_descendants_to_game_cgroup();
     }
-    read_game_cgroup_pids().into_iter().filter(|&p| Some(p) != exclude_pid && pid_alive(p)).count()
+    read_game_cgroup_pids()
+        .into_iter()
+        .filter(|&p| Some(p) != exclude_pid && pid_alive(p))
+        .count()
+}
+
+const FORBIDDEN_APP_RULES: [&str; 5] = ["leinux", "lgd", "leinux-core", "leinux.service", "acc-gw"];
+
+pub fn normalize_app_rules(rules: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in rules {
+        let rule = raw.trim();
+        if rule.len() < 2 || rule.len() > 512 {
+            continue;
+        }
+        let low = rule.to_ascii_lowercase();
+        if low.contains("acc-gw.router") || FORBIDDEN_APP_RULES.iter().any(|f| low == *f) {
+            continue;
+        }
+        if out.iter().any(|x| x.eq_ignore_ascii_case(rule)) {
+            continue;
+        }
+        out.push(rule.to_string());
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct ProcInfo {
+    pid: u32,
+    comm: String,
+    exe: String,
+    cmdline: String,
+}
+
+fn proc_children_map() -> HashMap<u32, Vec<u32>> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some(ppid) = stat
+            .rsplit_once(')')
+            .and_then(|(_, a)| a.split_whitespace().nth(1)?.parse::<u32>().ok())
+        {
+            if ppid > 1 {
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+    children
+}
+
+fn read_proc_info(pid: u32) -> Option<ProcInfo> {
+    if pid <= 1 || pid == std::process::id() {
+        return None;
+    }
+    let base = format!("/proc/{pid}");
+    let status = fs::read_to_string(format!("{base}/status")).ok()?;
+    // Only user-owned processes are eligible.
+    let uid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u32>()
+        .ok()?;
+    if uid == 0 {
+        return None;
+    }
+    if status
+        .lines()
+        .find_map(|l| l.strip_prefix("State:"))
+        .is_some_and(|s| s.trim_start().starts_with('Z'))
+    {
+        return None;
+    }
+    let cmd_raw = fs::read(format!("{base}/cmdline")).ok()?;
+    if cmd_raw.is_empty() {
+        return None;
+    }
+    let cmdline = String::from_utf8_lossy(&cmd_raw).replace('\0', " ");
+    let cmdline = cmdline.trim().to_string();
+    let comm = fs::read_to_string(format!("{base}/comm"))
+        .ok()?
+        .trim()
+        .to_string();
+    let exe = fs::read_link(format!("{base}/exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let comm_l = comm.to_ascii_lowercase();
+    let exe_l = exe.to_ascii_lowercase();
+    let cmd_l = cmdline.to_ascii_lowercase();
+    if comm_l == "leinux"
+        || comm_l == "lgd"
+        || comm_l.starts_with("acc-gw")
+        || exe_l.contains("acc-gw.router")
+        || cmd_l.contains("acc-gw.router.amd64")
+    {
+        return None;
+    }
+    Some(ProcInfo {
+        pid,
+        comm,
+        exe,
+        cmdline,
+    })
+}
+
+fn scan_processes() -> HashMap<u32, ProcInfo> {
+    let mut map = HashMap::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        if let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            if let Some(info) = read_proc_info(pid) {
+                map.insert(pid, info);
+            }
+        }
+    }
+    map
+}
+
+fn basename_win(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn clean_token(t: &str) -> &str {
+    t.trim_matches(|c| c == '"' || c == '\'' || c == ',')
+}
+
+fn derive_app_name(comm: &str, exe: &str, cmdline: &str) -> String {
+    for tok in cmdline.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("--webview-exe-name=") {
+            let name = basename_win(clean_token(v));
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    if comm.to_ascii_lowercase().ends_with(".exe") {
+        return comm.to_string();
+    }
+    for tok in cmdline.split_whitespace() {
+        let clean_tok = clean_token(tok);
+        let candidate = clean_tok.rsplit('=').next().unwrap_or(clean_tok);
+        if candidate.to_ascii_lowercase().ends_with(".exe") {
+            let name = basename_win(candidate);
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    let exe_base = basename_win(exe);
+    if !exe_base.is_empty() && !matches!(exe_base, "wine" | "wine64" | "wineserver") {
+        return exe_base.to_string();
+    }
+    comm.to_string()
+}
+
+fn is_hidden_running_app(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "wineserver"
+            | "winedevice.exe"
+            | "services.exe"
+            | "svchost.exe"
+            | "rpcss.exe"
+            | "plugplay.exe"
+            | "tabtip.exe"
+            | "xalia.exe"
+            | "conhost.exe"
+            | "explorer.exe"
+            | "steam.exe"
+            | "crashpadmainthr"
+            | "srt-bwrap"
+            | "pv-adverb"
+            | "reaper"
+    )
+}
+
+fn app_rule_matches(rule: &str, comm: &str, exe: &str, cmdline: &str) -> bool {
+    let r = rule.trim().to_ascii_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    comm.eq_ignore_ascii_case(rule)
+        || basename_win(exe).eq_ignore_ascii_case(rule)
+        || exe.eq_ignore_ascii_case(rule)
+        || cmdline.to_ascii_lowercase().contains(&r)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+pub fn list_running_apps(rules: &[String]) -> Vec<RunningApp> {
+    let rules = normalize_app_rules(rules);
+    let infos = scan_processes();
+    let mut by_name: BTreeMap<String, RunningApp> = BTreeMap::new();
+    for info in infos.values() {
+        let name = derive_app_name(&info.comm, &info.exe, &info.cmdline);
+        if name.is_empty() || is_hidden_running_app(&name) {
+            continue;
+        }
+        let selected = rules
+            .iter()
+            .any(|r| app_rule_matches(r, &info.comm, &info.exe, &info.cmdline));
+        let entry = by_name.entry(name.clone()).or_insert_with(|| RunningApp {
+            name,
+            cmdline: truncate_chars(&info.cmdline, 240),
+            pids: Vec::new(),
+            selected: false,
+        });
+        entry.pids.push(info.pid);
+        entry.selected |= selected;
+    }
+    let mut list: Vec<RunningApp> = by_name.into_values().collect();
+    list.sort_by(|a, b| {
+        b.selected.cmp(&a.selected).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    list.truncate(200);
+    list
+}
+
+pub fn sync_app_mode_cgroup() {
+    if !is_app_mode() || !is_scoped_mode() {
+        return;
+    }
+    let rules = app_rules().lock().map(|g| g.clone()).unwrap_or_default();
+    let infos = scan_processes();
+    let children = proc_children_map();
+    let mut desired: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<u32> = Vec::new();
+
+    if !rules.is_empty() {
+        for info in infos.values() {
+            if rules
+                .iter()
+                .any(|r| app_rule_matches(r, &info.comm, &info.exe, &info.cmdline))
+                && desired.insert(info.pid)
+            {
+                stack.push(info.pid);
+            }
+        }
+    }
+    let roots: Vec<u32> = scoped_roots()
+        .lock()
+        .map(|g| g.iter().copied().collect())
+        .unwrap_or_default();
+    for root in roots {
+        if infos.contains_key(&root) && desired.insert(root) {
+            stack.push(root);
+        }
+    }
+    while let Some(pid) = stack.pop() {
+        for &child in children.get(&pid).into_iter().flatten() {
+            if infos.contains_key(&child) && desired.insert(child) {
+                stack.push(child);
+            }
+        }
+    }
+
+    let current = read_game_cgroup_pids();
+    for pid in desired.difference(&current) {
+        let _ = move_pid_to_game_cgroup(*pid);
+    }
+    for pid in current.difference(&desired) {
+        restore_pid_cgroup(*pid);
+    }
 }
 
 pub fn state_dir() -> PathBuf {
@@ -179,14 +503,23 @@ pub fn state_dir() -> PathBuf {
 }
 
 pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T, pretty: bool, mode: Option<u32>) {
     if let Some(p) = path.parent() {
         let _ = fs::create_dir_all(p);
     }
-    let Ok(body) = (if pretty { serde_json::to_string_pretty(val) } else { serde_json::to_string(val) }) else { return };
+    let Ok(body) = (if pretty {
+        serde_json::to_string_pretty(val)
+    } else {
+        serde_json::to_string(val)
+    }) else {
+        return;
+    };
     let tmp = path.with_extension("tmp");
     if fs::write(&tmp, body).is_ok() {
         if let Some(m) = mode {
@@ -197,10 +530,18 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T, pretty: bool, mode:
 }
 
 pub fn read_device_mac() -> String {
-    [PathBuf::from("/sys/class/net/wlan0/address"), state_dir().join("device-mac")]
-        .into_iter()
-        .find_map(|p| fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
-        .unwrap_or_default()
+    [
+        PathBuf::from("/sys/class/net/wlan0/address"),
+        state_dir().join("device-mac"),
+    ]
+    .into_iter()
+    .find_map(|p| {
+        fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or_default()
 }
 
 pub fn list_tun_interfaces() -> Vec<String> {
@@ -220,21 +561,37 @@ pub fn has_active_tun() -> bool {
 }
 
 pub fn read_iface_bytes(iface: &str) -> (u64, u64) {
-    let stat = |name: &str| fs::read_to_string(format!("/sys/class/net/{iface}/statistics/{name}")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let stat = |name: &str| {
+        fs::read_to_string(format!("/sys/class/net/{iface}/statistics/{name}"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
     (stat("rx_bytes"), stat("tx_bytes"))
 }
 
 pub fn probe_udp_6066() -> &'static str {
     let up = ["/proc/net/udp", "/proc/net/udp6"].into_iter().any(|p| {
         fs::read_to_string(p).is_ok_and(|t| {
-            t.lines().skip(1).any(|l| l.split_whitespace().nth(1).and_then(|a| a.split(':').nth(1)).is_some_and(|x| x.eq_ignore_ascii_case("17b2")))
+            t.lines().skip(1).any(|l| {
+                l.split_whitespace()
+                    .nth(1)
+                    .and_then(|a| a.split(':').nth(1))
+                    .is_some_and(|x| x.eq_ignore_ascii_case("17b2"))
+            })
         })
     });
-    if up { "监听正常 (6066/udp)" } else { "未检测到 6066/udp 监听" }
+    if up {
+        "监听正常 (6066/udp)"
+    } else {
+        "未检测到 6066/udp 监听"
+    }
 }
 
 fn is_plugin_pid(pid: u32) -> bool {
-    pid > 0 && fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.windows(19).any(|w| w == b"acc-gw.router.amd64"))
+    pid > 0
+        && fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|c| c.windows(19).any(|w| w == b"acc-gw.router.amd64"))
 }
 
 pub fn find_plugin_pid() -> Option<u32> {
@@ -254,10 +611,16 @@ pub fn check_plugin_service() -> (bool, String) {
     if find_plugin_pid().is_some() {
         return (true, "active".into());
     }
-    match Command::new("systemctl").args(["is-active", crate::CORE_SERVICE]).output() {
+    match Command::new("systemctl")
+        .args(["is-active", crate::CORE_SERVICE])
+        .output()
+    {
         Ok(o) => {
             let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            (o.status.success() || s == "activating", if s.is_empty() { "inactive".into() } else { s })
+            (
+                o.status.success() || s == "activating",
+                if s.is_empty() { "inactive".into() } else { s },
+            )
         }
         Err(_) => (false, "unknown".into()),
     }
@@ -290,8 +653,12 @@ pub fn flush_dns_cache() {
 }
 
 fn probe_dns_real_ip(server_ip: &str) -> bool {
-    let Ok(addr) = format!("{server_ip}:53").parse::<SocketAddr>() else { return false };
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return false };
+    let Ok(addr) = format!("{server_ip}:53").parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
     let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = sock.set_write_timeout(Some(Duration::from_millis(400)));
     let q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03api\x0csteampowered\x03com\x00\x00\x01\x00\x01";
@@ -299,7 +666,9 @@ fn probe_dns_real_ip(server_ip: &str) -> bool {
     if sock.send_to(q, addr).is_err() {
         return false;
     }
-    let Ok((n, _)) = sock.recv_from(&mut buf) else { return false };
+    let Ok((n, _)) = sock.recv_from(&mut buf) else {
+        return false;
+    };
     if n < 16 || (buf[3] & 0x0f) != 0 {
         return false;
     }
@@ -308,7 +677,9 @@ fn probe_dns_real_ip(server_ip: &str) -> bool {
 }
 
 fn lladdr<'a>(parts: &[&'a str]) -> Option<&'a str> {
-    parts.get(parts.iter().position(|&x| x == "lladdr")? + 1).copied()
+    parts
+        .get(parts.iter().position(|&x| x == "lladdr")? + 1)
+        .copied()
 }
 
 pub fn detect_gateway_ip() -> String {
@@ -317,26 +688,44 @@ pub fn detect_gateway_ip() -> String {
             return g.1.clone();
         }
     }
-    let default_gw = Command::new("ip").args(["route", "show", "default"]).output().ok().and_then(|o| {
-        let s = String::from_utf8_lossy(&o.stdout);
-        let p: Vec<&str> = s.split_whitespace().collect();
-        p.get(p.iter().position(|&x| x == "via")? + 1).map(|ip| (*ip).to_string())
-    }).unwrap_or_default();
+    let default_gw = Command::new("ip")
+        .args(["route", "show", "default"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let p: Vec<&str> = s.split_whitespace().collect();
+            p.get(p.iter().position(|&x| x == "via")? + 1)
+                .map(|ip| (*ip).to_string())
+        })
+        .unwrap_or_default();
 
     let v6_router_v4 = (|| -> Option<String> {
-        let v6 = Command::new("ip").args(["-6", "neigh", "show"]).output().ok()?;
-        let macs: BTreeSet<String> = String::from_utf8_lossy(&v6.stdout).lines().filter_map(|l| {
-            let p: Vec<&str> = l.split_whitespace().collect();
-            p.contains(&"router").then(|| lladdr(&p))?.map(str::to_ascii_lowercase)
-        }).collect();
+        let v6 = Command::new("ip")
+            .args(["-6", "neigh", "show"])
+            .output()
+            .ok()?;
+        let macs: BTreeSet<String> = String::from_utf8_lossy(&v6.stdout)
+            .lines()
+            .filter_map(|l| {
+                let p: Vec<&str> = l.split_whitespace().collect();
+                p.contains(&"router")
+                    .then(|| lladdr(&p))?
+                    .map(str::to_ascii_lowercase)
+            })
+            .collect();
         if macs.is_empty() {
             return None;
         }
-        let v4 = Command::new("ip").args(["-4", "neigh", "show"]).output().ok()?;
+        let v4 = Command::new("ip")
+            .args(["-4", "neigh", "show"])
+            .output()
+            .ok()?;
         String::from_utf8_lossy(&v4.stdout).lines().find_map(|l| {
             let p: Vec<&str> = l.split_whitespace().collect();
             let ip = *p.first()?;
-            macs.contains(&lladdr(&p)?.to_ascii_lowercase()).then(|| ip.to_string())
+            macs.contains(&lladdr(&p)?.to_ascii_lowercase())
+                .then(|| ip.to_string())
         })
     })();
 
@@ -345,7 +734,11 @@ pub fn detect_gateway_ip() -> String {
         chosen = v4;
     } else if !default_gw.is_empty() && !probe_dns_real_ip(&default_gw) {
         if let Some((prefix, _)) = default_gw.rsplit_once('.') {
-            if let Some(c) = ["1", "254"].into_iter().map(|s| format!("{prefix}.{s}")).find(|c| c != &default_gw && probe_dns_real_ip(c)) {
+            if let Some(c) = ["1", "254"]
+                .into_iter()
+                .map(|s| format!("{prefix}.{s}"))
+                .find(|c| c != &default_gw && probe_dns_real_ip(c))
+            {
                 chosen = c;
             }
         }
@@ -366,11 +759,21 @@ pub fn resolve_local_dns_list(custom_dns: &str) -> Vec<String> {
             .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| if s.contains(':') { s.into() } else { format!("{s}:53") })
+            .map(|s| {
+                if s.contains(':') {
+                    s.into()
+                } else {
+                    format!("{s}:53")
+                }
+            })
             .collect()
     } else {
         let gw = detect_gateway_ip();
-        if !gw.is_empty() && probe_dns_real_ip(&gw) { vec![format!("{gw}:53"), "223.5.5.5:53".into()] } else { Vec::new() }
+        if !gw.is_empty() && probe_dns_real_ip(&gw) {
+            vec![format!("{gw}:53"), "223.5.5.5:53".into()]
+        } else {
+            Vec::new()
+        }
     };
     if dns.is_empty() {
         dns.extend(["223.5.5.5:53".into(), "119.29.29.29:53".into()]);
@@ -381,15 +784,27 @@ pub fn resolve_local_dns_list(custom_dns: &str) -> Vec<String> {
 pub fn ensure_tun_mtu() {
     let target = TUN_TARGET_MTU.to_string();
     for iface in list_tun_interfaces() {
-        let cur = fs::read_to_string(format!("/sys/class/net/{iface}/mtu")).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+        let cur = fs::read_to_string(format!("/sys/class/net/{iface}/mtu"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
         if cur > TUN_TARGET_MTU {
-            let _ = Command::new("ip").args(["link", "set", "dev", &iface, "mtu", &target]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            let _ = Command::new("ip")
+                .args(["link", "set", "dev", &iface, "mtu", &target])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 }
 
 fn run_ipt(args: &[&str]) -> bool {
-    Command::new("iptables").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    Command::new("iptables")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 pub fn install_mangle_guard() {
@@ -418,7 +833,9 @@ pub fn install_mangle_guard() {
 
     let ok = Command::new("iptables-restore")
         .arg("--noflush")
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .and_then(|mut c| {
             if let Some(mut s) = c.stdin.take() {
@@ -442,7 +859,9 @@ pub fn remove_mangle_guard() {
 }
 
 pub fn run_cleanup_net() {
-    let _ = Command::new("/bin/sh").arg(Path::new(LEIGOD_DIR).join("leigod_cleanup_net.sh")).status();
+    let _ = Command::new("/bin/sh")
+        .arg(Path::new(LEIGOD_DIR).join("leigod_cleanup_net.sh"))
+        .status();
 }
 
 pub fn check_firewall_periodic(force: bool) {
@@ -450,12 +869,20 @@ pub fn check_firewall_periodic(force: bool) {
     if !force && !has_tun && FW_VERIFIED_CLEAN.load(Ordering::SeqCst) {
         return;
     }
-    if !force && has_tun && !is_stop_enforced()
-        && last_fw_check().lock().ok().is_some_and(|ts| ts.is_some_and(|t| t.elapsed() < Duration::from_secs(10)))
+    if !force
+        && has_tun
+        && !is_stop_enforced()
+        && last_fw_check()
+            .lock()
+            .ok()
+            .is_some_and(|ts| ts.is_some_and(|t| t.elapsed() < Duration::from_secs(10)))
     {
         return;
     }
-    if let Ok(out) = Command::new("iptables").args(["-t", "mangle", "-S", "OUTPUT"]).output() {
+    if let Ok(out) = Command::new("iptables")
+        .args(["-t", "mangle", "-S", "OUTPUT"])
+        .output()
+    {
         let s = String::from_utf8_lossy(&out.stdout);
         let has_rules = s.contains("0x10") || s.contains("GAMEACC");
         if is_stop_enforced() {
@@ -492,8 +919,73 @@ mod tests {
 
     #[test]
     fn test_parse_cgroup_v2_path() {
-        assert_eq!(parse_cgroup_v2_path("0::/user.slice/user-1000.slice/session-3.scope\n").as_deref(), Some("user.slice/user-1000.slice/session-3.scope"));
+        assert_eq!(
+            parse_cgroup_v2_path("0::/user.slice/user-1000.slice/session-3.scope\n").as_deref(),
+            Some("user.slice/user-1000.slice/session-3.scope")
+        );
         assert_eq!(parse_cgroup_v2_path("0::/leinux-games\n"), None);
         assert_eq!(parse_cgroup_v2_path("0::/\n"), None);
+    }
+
+    #[test]
+    fn test_normalize_app_rules() {
+        let rules = vec![
+            "  WowClassic.exe ".to_string(),
+            "wowclassic.exe".to_string(),
+            "".to_string(),
+            "leinux".to_string(),
+            "acc-gw.router.amd64".to_string(),
+            "capybara".to_string(),
+        ];
+        assert_eq!(
+            normalize_app_rules(&rules),
+            vec!["WowClassic.exe".to_string(), "capybara".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_app_rule_matching_and_names() {
+        assert!(app_rule_matches(
+            "WowClassic.exe",
+            "main",
+            "/usr/bin/wine64",
+            r"Z:\mnt\data\capybara\client\.capy\relay\WowClassic.exe --classic-session",
+        ));
+        assert!(app_rule_matches(
+            "capybara",
+            "capy-launcher.exe",
+            "",
+            r"Z:\mnt\data\capybara\capy-launcher.exe",
+        ));
+        assert!(!app_rule_matches(
+            "firefox",
+            "chrome",
+            "/opt/google/chrome/chrome",
+            "/opt/google/chrome/chrome",
+        ));
+        assert_eq!(
+            derive_app_name(
+                "main",
+                "/usr/bin/wine64",
+                r"Z:\mnt\data\capybara\capy-launcher.exe"
+            ),
+            "capy-launcher.exe"
+        );
+        assert_eq!(
+            derive_app_name(
+                "WowClassic.exe",
+                "/usr/bin/wine64",
+                r"Z:\mnt\data\capybara\client\_classic_era_\WowClassic.exe",
+            ),
+            "WowClassic.exe"
+        );
+        assert_eq!(
+            derive_app_name(
+                "chrome",
+                "/opt/google/chrome/chrome",
+                "/opt/google/chrome/chrome",
+            ),
+            "chrome"
+        );
     }
 }

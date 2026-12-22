@@ -1,8 +1,9 @@
 use crate::net::{
     attach_pid_to_game_cgroup, check_firewall_periodic, check_plugin_service,
     count_game_cgroup_procs, ensure_tun_mtu, flush_dns_cache, has_active_tun, install_mangle_guard,
-    is_scoped_mode, list_tun_interfaces, probe_udp_6066, read_iface_bytes, read_ini_values,
-    resolve_local_dns_list, run_cleanup_net, set_scoped_mode, set_stop_enforced,
+    is_app_mode, is_scoped_mode, list_running_apps, list_tun_interfaces, normalize_app_rules,
+    probe_udp_6066, read_iface_bytes, read_ini_values, resolve_local_dns_list, run_cleanup_net,
+    set_app_mode, set_scoped_mode, set_stop_enforced, sync_app_mode_cgroup,
     unregister_scoped_root_pid,
 };
 use crate::profiles::{
@@ -49,7 +50,9 @@ fn send_json<T: Serialize>(mut stream: TcpStream, status: u16, val: &T) {
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    query.split('&').find_map(|p| p.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
+    query
+        .split('&')
+        .find_map(|p| p.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
 }
 
 fn build_daemon_snapshot(known_rev: u64, include_account: bool) -> DaemonSnapshot {
@@ -76,20 +79,47 @@ fn build_daemon_snapshot(known_rev: u64, include_account: bool) -> DaemonSnapsho
         udp_6066: probe_udp_6066().into(),
         version: ini.version,
         is_accelerating: acc.is_accelerating,
-        scoped_procs: if is_scoped_mode() { count_game_cgroup_procs(None) } else { 0 },
+        accel_scope: if acc.is_accelerating {
+            if is_app_mode() {
+                "apps".into()
+            } else if is_scoped_mode() {
+                "process".into()
+            } else {
+                "global".into()
+            }
+        } else {
+            String::new()
+        },
+        scoped_procs: if is_scoped_mode() {
+            count_game_cgroup_procs(None)
+        } else {
+            0
+        },
         active_area: acc.active_area,
-        active_node: if acc.is_accelerating { current_active_node_endpoint() } else { String::new() },
+        active_node: if acc.is_accelerating {
+            current_active_node_endpoint()
+        } else {
+            String::new()
+        },
         last_area: acct_cfg.last_area,
         net_delay: acc.net_delay,
         loss_rate: acc.loss_rate,
         profiles_rev: rev,
-        profiles: (known_rev != rev || known_rev == 0)
-            .then(|| stored.into_iter().map(|p| p.summary).collect::<Vec<ProfileSummary>>()),
+        profiles: (known_rev != rev || known_rev == 0).then(|| {
+            stored
+                .into_iter()
+                .map(|p| p.summary)
+                .collect::<Vec<ProfileSummary>>()
+        }),
         account: include_account.then(fetch_account_snapshot),
     }
 }
 
-fn execute_start_for_conf(catalog: i64, sub_catalog: i64, raw_conf: &Value) -> Result<Value, String> {
+fn execute_start_for_conf(
+    catalog: i64,
+    sub_catalog: i64,
+    raw_conf: &Value,
+) -> Result<Value, String> {
     set_stop_enforced(false);
     let cfg = load_account_config();
     let p_tok = resolve_p_token(&cfg);
@@ -97,9 +127,17 @@ fn execute_start_for_conf(catalog: i64, sub_catalog: i64, raw_conf: &Value) -> R
         let _ = ensure_router_bound(&p_tok, &cfg.user_id, &cfg.app_id, &cfg.req_channel, false);
     }
     let ini = read_ini_values();
-    let uid = if !cfg.user_id.trim().is_empty() { &cfg.user_id } else { &ini.user_id };
+    let uid = if !cfg.user_id.trim().is_empty() {
+        &cfg.user_id
+    } else {
+        &ini.user_id
+    };
     let (sanitized, _) = sanitize_acc_conf(raw_conf, &resolve_local_dns_list(&cfg.custom_dns));
-    let area = sanitized["game"]["area"].as_str().unwrap_or("").trim().to_lowercase();
+    let area = sanitized["game"]["area"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
     if !area.is_empty() && cfg.last_area != area {
         let mut updated = cfg.clone();
         updated.last_area = area;
@@ -107,7 +145,11 @@ fn execute_start_for_conf(catalog: i64, sub_catalog: i64, raw_conf: &Value) -> R
     }
     let live_conf = prepare_live_conf(sanitized, &p_tok, uid, &cfg.app_id, &cfg.req_channel);
     install_mangle_guard();
-    let resp = core_rpc("STARTACC", json!({"token": ini.rtoken, "catalog": catalog, "subCatalog": sub_catalog, "conf": live_conf}), 5000)?;
+    let resp = core_rpc(
+        "STARTACC",
+        json!({"token": ini.rtoken, "catalog": catalog, "subCatalog": sub_catalog, "conf": live_conf}),
+        5000,
+    )?;
     if resp["code"].as_i64() == Some(0) {
         for _ in 0..45 {
             if has_active_tun() {
@@ -123,7 +165,10 @@ fn execute_start_for_conf(catalog: i64, sub_catalog: i64, raw_conf: &Value) -> R
 }
 
 fn acc_ok(area: &str, name: &str) -> (u16, Value) {
-    (200, json!({"ok": true, "code": 0, "area": area, "name": name, "node": current_active_node_endpoint()}))
+    (
+        200,
+        json!({"ok": true, "code": 0, "area": area, "name": name, "node": current_active_node_endpoint()}),
+    )
 }
 
 fn handle_acc_start(req: &Value) -> (u16, Value) {
@@ -132,16 +177,51 @@ fn handle_acc_start(req: &Value) -> (u16, Value) {
         area = load_account_config().last_area.trim().to_lowercase();
     }
     if area.is_empty() {
-        return (400, json!({"ok": false, "msg": "未选择加速区服，首次使用请先选择区服（可用 lgd --list 查看）"}));
+        return (
+            400,
+            json!({"ok": false, "msg": "未选择加速区服，首次使用请先选择区服（可用 lgd --list 查看）"}),
+        );
     }
     let (profiles, _) = scan_profiles();
-    let Some(prof) = profiles.iter().find(|p| p.summary.area.eq_ignore_ascii_case(&area)) else {
+    let Some(prof) = profiles
+        .iter()
+        .find(|p| p.summary.area.eq_ignore_ascii_case(&area))
+    else {
         let avail: Vec<&str> = profiles.iter().map(|p| p.summary.area.as_str()).collect();
-        return (400, json!({"ok": false, "msg": format!("未知区服 '{area}'，可用: {}", avail.join(", "))}));
+        return (
+            400,
+            json!({"ok": false, "msg": format!("未知区服 '{area}'，可用: {}", avail.join(", "))}),
+        );
     };
 
-    let cgroup_pid = req["cgroup_pid"].as_u64().and_then(|n| u32::try_from(n).ok());
+    let cgroup_pid = req["cgroup_pid"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok());
+    let requested_scope = if cgroup_pid.is_some() {
+        "process"
+    } else {
+        match req
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("global")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "apps" => "apps",
+            _ => "global",
+        }
+    };
+    let prev_scope = if is_app_mode() {
+        "apps"
+    } else if is_scoped_mode() {
+        "process"
+    } else {
+        "global"
+    };
+
     if let Some(pid) = cgroup_pid {
+        set_app_mode(false, Vec::new());
         if let Err(msg) = attach_pid_to_game_cgroup(pid) {
             return (500, json!({"ok": false, "msg": msg}));
         }
@@ -154,34 +234,68 @@ fn handle_acc_start(req: &Value) -> (u16, Value) {
                 let _ = count_game_cgroup_procs(None);
             }
         });
-    } else if count_game_cgroup_procs(None) == 0 {
+    } else if requested_scope == "apps" {
+        let apps = normalize_app_rules(&load_account_config().accelerated_apps);
+        if apps.is_empty() {
+            return (
+                400,
+                json!({"ok": false, "msg": "请先在应用列表中选择要加速的应用"}),
+            );
+        }
+        set_app_mode(true, apps);
+        set_scoped_mode(true);
+        sync_app_mode_cgroup();
+    } else {
+        set_app_mode(false, Vec::new());
         set_scoped_mode(false);
     }
 
     if req["recover"].as_bool().unwrap_or(true) {
         let _ = webapi_post_with_auto_renew("/api/user/recover");
     }
+    let cur = query_active_acc_state(&read_ini_values().rtoken);
     if has_active_tun() {
-        let cur = query_active_acc_state(&read_ini_values().rtoken);
-        if !cur.active_area.is_empty() && !cur.active_area.eq_ignore_ascii_case(&prof.summary.area) {
+        if !cur.active_area.is_empty() && !cur.active_area.eq_ignore_ascii_case(&prof.summary.area)
+        {
             clear_active_node_state();
         }
-        if cgroup_pid.is_some() && cur.is_accelerating && cur.active_area.eq_ignore_ascii_case(&prof.summary.area) {
-            ensure_tun_mtu();
-            install_mangle_guard();
-            return acc_ok(&prof.summary.area, &prof.summary.name);
+        if cur.is_accelerating && cur.active_area.eq_ignore_ascii_case(&prof.summary.area) {
+            // Reuse an active tunnel when only the acceleration scope changed.
+            let reuse_tunnel = match requested_scope {
+                "process" => cgroup_pid.is_some(),
+                "apps" => true,
+                _ => prev_scope != "global",
+            };
+            if reuse_tunnel {
+                ensure_tun_mtu();
+                install_mangle_guard();
+                if requested_scope == "apps" {
+                    sync_app_mode_cgroup();
+                }
+                return acc_ok(&prof.summary.area, &prof.summary.name);
+            }
         }
     }
 
     let res = execute_start_for_conf(prof.summary.catalog, prof.summary.sub_catalog, &prof.conf);
     match res {
-        Ok(r) if r["code"].as_i64() == Some(0) => acc_ok(&prof.summary.area, &prof.summary.name),
+        Ok(r) if r["code"].as_i64() == Some(0) => {
+            if requested_scope == "apps" {
+                sync_app_mode_cgroup();
+            }
+            acc_ok(&prof.summary.area, &prof.summary.name)
+        }
         other => {
-            if cgroup_pid.is_some() && count_game_cgroup_procs(cgroup_pid) == 0 {
+            if requested_scope == "apps"
+                || (cgroup_pid.is_some() && count_game_cgroup_procs(cgroup_pid) == 0)
+            {
                 set_scoped_mode(false);
             }
             match other {
-                Ok(r) => (502, json!({"ok": false, "code": r["code"], "msg": "启动加速失败", "rpc": r})),
+                Ok(r) => (
+                    502,
+                    json!({"ok": false, "code": r["code"], "msg": "启动加速失败", "rpc": r}),
+                ),
                 Err(e) => (502, json!({"ok": false, "code": -1, "msg": e})),
             }
         }
@@ -191,16 +305,33 @@ fn handle_acc_start(req: &Value) -> (u16, Value) {
 fn handle_switch_node() -> (u16, Value) {
     let cur = query_active_acc_state(&read_ini_values().rtoken);
     if !cur.is_accelerating || cur.active_area.is_empty() {
-        return (400, json!({"ok": false, "msg": "当前未处于加速状态，请先启动加速"}));
+        return (
+            400,
+            json!({"ok": false, "msg": "当前未处于加速状态，请先启动加速"}),
+        );
     }
     let (profiles, _) = scan_profiles();
-    let Some(prof) = profiles.iter().find(|p| p.summary.area.eq_ignore_ascii_case(&cur.active_area)) else {
-        return (400, json!({"ok": false, "msg": format!("未找到区服 '{}' 的节点配置", cur.active_area)}));
+    let Some(prof) = profiles
+        .iter()
+        .find(|p| p.summary.area.eq_ignore_ascii_case(&cur.active_area))
+    else {
+        return (
+            400,
+            json!({"ok": false, "msg": format!("未找到区服 '{}' 的节点配置", cur.active_area)}),
+        );
     };
     mark_current_node_excluded(&prof.summary.area);
     match execute_start_for_conf(prof.summary.catalog, prof.summary.sub_catalog, &prof.conf) {
-        Ok(r) if r["code"].as_i64() == Some(0) => acc_ok(&prof.summary.area, &prof.summary.name),
-        Ok(r) => (502, json!({"ok": false, "code": r["code"], "msg": "切换节点失败", "rpc": r})),
+        Ok(r) if r["code"].as_i64() == Some(0) => {
+            if is_app_mode() {
+                sync_app_mode_cgroup();
+            }
+            acc_ok(&prof.summary.area, &prof.summary.name)
+        }
+        Ok(r) => (
+            502,
+            json!({"ok": false, "code": r["code"], "msg": "切换节点失败", "rpc": r}),
+        ),
         Err(e) => (502, json!({"ok": false, "code": -1, "msg": e})),
     }
 }
@@ -208,11 +339,19 @@ fn handle_switch_node() -> (u16, Value) {
 fn handle_save_token(req: &Value) -> Value {
     let mut cfg = load_account_config();
     let mut need_check = false;
-    if let Some(raw) = req["account_token"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = req["account_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let tok = if raw.starts_with('{') {
             serde_json::from_str::<Value>(raw)
                 .ok()
-                .and_then(|v| ["account_token", "p_token", "token"].into_iter().find_map(|k| v[k].as_str().map(str::to_string)))
+                .and_then(|v| {
+                    ["account_token", "p_token", "token"]
+                        .into_iter()
+                        .find_map(|k| v[k].as_str().map(str::to_string))
+                })
                 .unwrap_or_else(|| raw.to_string())
         } else {
             raw.to_string()
@@ -224,7 +363,13 @@ fn handle_save_token(req: &Value) -> Value {
             cfg.req_channel.clear();
             if refresh_web_token(&mut cfg, &tok).is_some() {
                 if !cfg.user_id.is_empty() {
-                    let _ = ensure_router_bound(&tok, &cfg.user_id, &cfg.app_id, &cfg.req_channel, false);
+                    let _ = ensure_router_bound(
+                        &tok,
+                        &cfg.user_id,
+                        &cfg.app_id,
+                        &cfg.req_channel,
+                        false,
+                    );
                 }
             } else {
                 cfg.account_token.clear();
@@ -243,17 +388,57 @@ fn handle_save_token(req: &Value) -> Value {
     if let Some(la) = req.get("last_area").and_then(Value::as_str) {
         cfg.last_area = la.trim().to_lowercase();
     }
-    let dns_changed = req.get("custom_dns").and_then(Value::as_str).map(|s| cfg.custom_dns = s.trim().into()).is_some();
+    let dns_changed = req
+        .get("custom_dns")
+        .and_then(Value::as_str)
+        .map(|s| cfg.custom_dns = s.trim().into())
+        .is_some();
+    let mut apps_changed = false;
+    if let Some(scope) = req.get("accel_scope").and_then(Value::as_str) {
+        let scope = match scope.trim().to_ascii_lowercase().as_str() {
+            "apps" => "apps",
+            _ => "global",
+        };
+        cfg.accel_scope = scope.to_string();
+    }
+    if let Some(arr) = req.get("accelerated_apps").and_then(Value::as_array) {
+        let rules: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let norm = normalize_app_rules(&rules);
+        if cfg.accelerated_apps != norm {
+            cfg.accelerated_apps = norm;
+            apps_changed = true;
+        }
+    }
 
     save_account_config(&cfg);
+    if apps_changed && is_app_mode() {
+        set_app_mode(true, cfg.accelerated_apps.clone());
+        sync_app_mode_cgroup();
+    }
     if need_check || dns_changed {
         invalidate_profile_cache();
     }
     if dns_changed {
         let _ = scan_profiles();
     }
-    let info = if need_check { webapi_post_with_auto_renew("/api/user/info").unwrap_or_else(|_| json!({})) } else { json!({}) };
-    json!({"ok": true, "auto_pause_on_stop": cfg.auto_pause_on_stop, "custom_dns": cfg.custom_dns, "last_area": cfg.last_area, "response": info})
+    let info = if need_check {
+        webapi_post_with_auto_renew("/api/user/info").unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+    json!({
+        "ok": true,
+        "auto_pause_on_stop": cfg.auto_pause_on_stop,
+        "custom_dns": cfg.custom_dns,
+        "last_area": cfg.last_area,
+        "accel_scope": cfg.accel_scope,
+        "accelerated_apps": cfg.accelerated_apps,
+        "response": info
+    })
 }
 
 fn read_http_request(stream: &TcpStream) -> Result<(String, String, String, Value), u16> {
@@ -263,7 +448,9 @@ fn read_http_request(stream: &TcpStream) -> Result<(String, String, String, Valu
         return Err(400);
     }
     let mut parts = line.split_whitespace();
-    let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return Err(400) };
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return Err(400);
+    };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (method, path, query) = (method.into(), path.into(), query.into());
     let mut len = 0usize;
@@ -285,7 +472,11 @@ fn read_http_request(stream: &TcpStream) -> Result<(String, String, String, Valu
     if len > 0 && reader.read_exact(&mut buf).is_err() {
         return Err(400);
     }
-    let body = if buf.is_empty() { json!({}) } else { serde_json::from_slice(&buf).unwrap_or_else(|_| json!({})) };
+    let body = if buf.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&buf).unwrap_or_else(|_| json!({}))
+    };
     Ok((method, path, query, body))
 }
 
@@ -301,8 +492,38 @@ fn handle_client(stream: TcpStream) {
 
     let (code, val) = match (method.as_str(), path.as_str()) {
         ("GET", "/api/status") => {
-            let rev = query_param(&query, "known_rev").and_then(|s| s.parse().ok()).unwrap_or(0);
-            return send_json(stream, 200, &build_daemon_snapshot(rev, query_param(&query, "include_account") == Some("1")));
+            let rev = query_param(&query, "known_rev")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            return send_json(
+                stream,
+                200,
+                &build_daemon_snapshot(rev, query_param(&query, "include_account") == Some("1")),
+            );
+        }
+        ("GET", "/api/apps") => {
+            let cfg = load_account_config();
+            let active_scope = if has_active_tun() {
+                if is_app_mode() {
+                    "apps"
+                } else if is_scoped_mode() {
+                    "process"
+                } else {
+                    "global"
+                }
+            } else {
+                ""
+            };
+            return send_json(
+                stream,
+                200,
+                &json!({
+                    "scope": cfg.accel_scope,
+                    "apps": cfg.accelerated_apps,
+                    "running": list_running_apps(&cfg.accelerated_apps),
+                    "active_scope": active_scope,
+                }),
+            );
         }
         ("POST", "/api/acc/start") => handle_acc_start(&req),
         ("POST", "/api/acc/switch-node") => handle_switch_node(),
@@ -313,7 +534,10 @@ fn handle_client(stream: TcpStream) {
             }
             let rem = count_game_cgroup_procs(ex);
             if is_scoped_mode() && rem == 0 {
-                (200, json!({"ok": true, "paused": true, "remaining": 0, "pause": pause_account_time()}))
+                (
+                    200,
+                    json!({"ok": true, "paused": true, "remaining": 0, "pause": pause_account_time()}),
+                )
             } else {
                 (200, json!({"ok": true, "paused": false, "remaining": rem}))
             }
@@ -322,33 +546,56 @@ fn handle_client(stream: TcpStream) {
             let cfg = load_account_config();
             let p_tok = resolve_p_token(&cfg);
             if !p_tok.is_empty() {
-                let _ = ensure_router_bound(&p_tok, &cfg.user_id, &cfg.app_id, &cfg.req_channel, true);
+                let _ =
+                    ensure_router_bound(&p_tok, &cfg.user_id, &cfg.app_id, &cfg.req_channel, true);
             }
             let ini = read_ini_values();
-            match core_rpc("AUTOREPAIRBOUND", json!({"rToken": ini.rtoken, "userId": ini.user_id}), 5000) {
+            match core_rpc(
+                "AUTOREPAIRBOUND",
+                json!({"rToken": ini.rtoken, "userId": ini.user_id}),
+                5000,
+            ) {
                 Ok(r) => (200, r),
-                Err(e) => (502, json!({"code": -1, "err": format!("连接 127.0.0.1:5588/ws 失败: {e}")})),
+                Err(e) => (
+                    502,
+                    json!({"code": -1, "err": format!("连接 127.0.0.1:5588/ws 失败: {e}")}),
+                ),
             }
         }
         ("POST", "/api/cleanup-net") => {
             run_cleanup_net();
-            (200, json!({"ok": true, "msg": "已清理 GAMEACC 链、策略路由表 99、ipset 与残留 tun 接口"}))
+            (
+                200,
+                json!({"ok": true, "msg": "已清理 GAMEACC 链、策略路由表 99、ipset 与残留 tun 接口"}),
+            )
         }
         ("POST", "/api/profiles/refresh") => match refresh_cloud_profiles(8) {
-            Ok(n) => (200, json!({"ok": true, "count": n, "msg": format!("已从雷神云端同步 {n} 个区服最新节点池")})),
+            Ok(n) => (
+                200,
+                json!({"ok": true, "count": n, "msg": format!("已从雷神云端同步 {n} 个区服最新节点池")}),
+            ),
             Err(msg) => (502, json!({"ok": false, "msg": msg})),
         },
         ("POST", "/api/service-restart") => {
-            let ok = Command::new("systemctl").args(["restart", CORE_SERVICE]).status().is_ok_and(|s| s.success());
-            let msg = if ok { format!("已安全重启 {CORE_SERVICE} 守护服务") } else { "重启服务失败".into() };
+            let ok = Command::new("systemctl")
+                .args(["restart", CORE_SERVICE])
+                .status()
+                .is_ok_and(|s| s.success());
+            let msg = if ok {
+                format!("已安全重启 {CORE_SERVICE} 守护服务")
+            } else {
+                "重启服务失败".into()
+            };
             (if ok { 200 } else { 500 }, json!({"ok": ok, "msg": msg}))
         }
         ("POST", "/api/account/save-token") => (200, handle_save_token(&req)),
         ("POST", "/api/account/pause") => (200, pause_account_time()),
-        ("POST", "/api/account/recover") => match webapi_post_with_auto_renew("/api/user/recover") {
-            Ok(r) => (200, r),
-            Err(e) => (502, json!({"code": -1, "msg": e})),
-        },
+        ("POST", "/api/account/recover") => {
+            match webapi_post_with_auto_renew("/api/user/recover") {
+                Ok(r) => (200, r),
+                Err(e) => (502, json!({"code": -1, "msg": e})),
+            }
+        }
         _ => (404, json!({"error": "Not found"})),
     };
     send_json(stream, code, &val);
@@ -390,11 +637,14 @@ pub fn run_daemon() {
                 let _ = TcpStream::connect(&wake);
                 break;
             }
+            if is_app_mode() && tick.is_multiple_of(2) {
+                sync_app_mode_cgroup();
+            }
             if tick.is_multiple_of(10) {
                 if has_active_tun() || tick.is_multiple_of(50) {
                     let _ = scan_profiles();
                 }
-                if is_scoped_mode() && count_game_cgroup_procs(None) == 0 {
+                if is_scoped_mode() && !is_app_mode() && count_game_cgroup_procs(None) == 0 {
                     empty = empty.saturating_add(1);
                     if empty >= 2 {
                         empty = 0;
@@ -420,7 +670,9 @@ pub fn run_daemon() {
         }
     }
     let cfg = load_account_config();
-    if (!cfg.account_token.trim().is_empty() || !resolve_p_token(&cfg).is_empty()) && cfg.auto_pause_on_stop {
+    if (!cfg.account_token.trim().is_empty() || !resolve_p_token(&cfg).is_empty())
+        && cfg.auto_pause_on_stop
+    {
         let _ = pause_account_time();
     }
 }

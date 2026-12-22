@@ -1,6 +1,6 @@
 use crate::http_request;
 use crate::login::{has_login_browser, run_browser_login_popup};
-use crate::types::{AccountSnapshot, DaemonSnapshot, ProfileSummary, CONTINENT_ORDER};
+use crate::types::{AccountSnapshot, DaemonSnapshot, ProfileSummary, RunningApp, CONTINENT_ORDER};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -11,6 +11,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::env;
 use std::sync::mpsc;
@@ -42,6 +43,7 @@ enum CheckMode {
 }
 
 struct WorkerTask {
+    method: &'static str,
     path: &'static str,
     body: Value,
     timeout_ms: u64,
@@ -53,11 +55,13 @@ struct WorkerTask {
     err_toast: &'static str,
     wait_ms: u64,
     snapshot_after: bool,
+    fetch_apps: bool,
 }
 
 impl WorkerTask {
     fn post(path: &'static str, body: Value, timeout_ms: u64) -> Self {
         Self {
+            method: "POST",
             path,
             body,
             timeout_ms,
@@ -69,6 +73,25 @@ impl WorkerTask {
             err_toast: "",
             wait_ms: 0,
             snapshot_after: true,
+            fetch_apps: false,
+        }
+    }
+
+    fn get_apps() -> Self {
+        Self {
+            method: "GET",
+            path: "/api/apps",
+            body: Value::Null,
+            timeout_ms: 5000,
+            check: CheckMode::None,
+            busy: None,
+            refresh_acct: false,
+            reset_rev: false,
+            ok_toast: None,
+            err_toast: "",
+            wait_ms: 0,
+            snapshot_after: false,
+            fetch_apps: true,
         }
     }
 
@@ -113,13 +136,47 @@ enum WorkerEvent {
     Snapshot(Box<DaemonSnapshot>),
     Toast(String),
     ClearBusy(BusyOp),
+    Apps(Box<Value>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Main,
     Regions,
+    Apps,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccelScope {
+    Global,
+    Apps,
+}
+
+impl AccelScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Apps => "apps",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "apps" => Self::Apps,
+            _ => Self::Global,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct AppsPayload {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    apps: Vec<String>,
+    #[serde(default)]
+    running: Vec<RunningApp>,
 }
 
 struct AppView {
@@ -137,6 +194,13 @@ struct AppView {
     token_input: Entity<InputState>,
     dns_input: Entity<InputState>,
     region_query: String,
+    app_input: Entity<InputState>,
+    app_search: Entity<InputState>,
+    app_query: String,
+    accel_scope: AccelScope,
+    selected_apps: Vec<String>,
+    running_apps: Vec<RunningApp>,
+    apps_loaded: bool,
     focus_handle: FocusHandle,
 
     page: Page,
@@ -180,7 +244,22 @@ fn run_worker_task(t: WorkerTask, evt_tx: &mpsc::Sender<WorkerEvent>, known_rev:
             let _ = evt_tx.send(WorkerEvent::Toast(msg));
         }
     };
-    let resp = http_request("POST", t.path, Some(&t.body), t.timeout_ms);
+    let resp = http_request(
+        t.method,
+        t.path,
+        if t.method == "GET" {
+            None
+        } else {
+            Some(&t.body)
+        },
+        t.timeout_ms,
+    );
+    if t.fetch_apps {
+        if let Ok(v) = resp {
+            let _ = evt_tx.send(WorkerEvent::Apps(Box::new(v)));
+        }
+        return;
+    }
     if t.wait_ms > 0 {
         thread::sleep(Duration::from_millis(t.wait_ms));
     }
@@ -316,6 +395,33 @@ fn action_row(
         .child(div().flex_none().child(trailing))
 }
 
+fn is_forbidden_app_rule(rule: &str) -> bool {
+    let low = rule.trim().to_ascii_lowercase();
+    low.len() < 2
+        || low.contains("acc-gw.router")
+        || matches!(
+            low.as_str(),
+            "leinux" | "lgd" | "leinux-core" | "leinux.service" | "acc-gw"
+        )
+}
+
+fn app_rule_matches(rule: &str, app: &RunningApp) -> bool {
+    let r = rule.trim().to_ascii_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    app.name.to_ascii_lowercase().contains(&r) || app.cmdline.to_ascii_lowercase().contains(&r)
+}
+
+fn short_text(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
 impl AppView {
     fn new(
         window: &mut Window,
@@ -335,6 +441,12 @@ impl AppView {
         let dns_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("留空则使用网关 DNS，例如 223.5.5.5:53")
         });
+        let app_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("应用名、路径或关键词，如 WowClassic.exe / capybara")
+        });
+        let app_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索正在运行的应用…"));
 
         let search_sub = cx.subscribe_in(
             &region_search,
@@ -361,6 +473,25 @@ impl AppView {
             |this: &mut Self, _input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.apply_dns(window, cx);
+                }
+            },
+        );
+        let app_input_sub = cx.subscribe_in(
+            &app_input,
+            window,
+            |this: &mut Self, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_app_input(window, cx);
+                }
+            },
+        );
+        let app_search_sub = cx.subscribe_in(
+            &app_search,
+            window,
+            |this: &mut Self, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.app_query = input.read(cx).value().to_string();
+                    cx.notify();
                 }
             },
         );
@@ -394,6 +525,7 @@ impl AppView {
                                 window.push_notification(Notification::info(msg), cx);
                             }
                             WorkerEvent::ClearBusy(op) => this.clear_busy(op),
+                            WorkerEvent::Apps(v) => this.apply_apps(*v, cx),
                         }
                     }
                     if had_events || (tick_notify && this.started_at.is_some()) {
@@ -407,10 +539,16 @@ impl AppView {
         })
         .detach();
 
-        Self {
+        let view = Self {
             cmd_tx,
             evt_tx,
-            _subs: vec![search_sub, token_sub, dns_sub],
+            _subs: vec![
+                search_sub,
+                token_sub,
+                dns_sub,
+                app_input_sub,
+                app_search_sub,
+            ],
             snap: DaemonSnapshot::default(),
             profiles: Vec::new(),
             account: AccountSnapshot::default(),
@@ -420,13 +558,22 @@ impl AppView {
             token_input,
             dns_input,
             region_query: String::new(),
+            app_input,
+            app_search,
+            app_query: String::new(),
+            accel_scope: AccelScope::Global,
+            selected_apps: Vec::new(),
+            running_apps: Vec::new(),
+            apps_loaded: false,
             focus_handle,
             page: Page::Main,
             busy: None,
             started_at: None,
             last_sample: None,
             speed_text: "—".into(),
-        }
+        };
+        view.send(WorkerTask::get_apps());
+        view
     }
 
     fn send(&self, task: WorkerTask) {
@@ -454,6 +601,153 @@ impl AppView {
         if self.is_busy(op) {
             self.busy = None;
         }
+    }
+
+    fn apply_apps(&mut self, value: Value, cx: &mut Context<Self>) {
+        if let Ok(payload) = serde_json::from_value::<AppsPayload>(value) {
+            self.accel_scope = AccelScope::from_str(&payload.scope);
+            self.selected_apps = payload.apps;
+            self.running_apps = payload.running;
+            self.apps_loaded = true;
+            self.refresh_running_selection();
+            cx.notify();
+        }
+    }
+
+    fn refresh_running_selection(&mut self) {
+        for app in &mut self.running_apps {
+            app.selected = self
+                .selected_apps
+                .iter()
+                .any(|rule| app_rule_matches(rule, app));
+        }
+    }
+
+    fn save_app_settings(&self) {
+        self.send(
+            WorkerTask::post(
+                "/api/account/save-token",
+                json!({
+                    "accel_scope": self.accel_scope.as_str(),
+                    "accelerated_apps": self.selected_apps.clone(),
+                }),
+                5000,
+            )
+            .no_snap(),
+        );
+    }
+
+    fn apply_app_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rule = self.app_input.read(cx).value().trim().to_string();
+        self.app_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        if rule.len() < 2 {
+            window.push_notification(
+                Notification::warning("请输入至少 2 个字符的应用名或关键词"),
+                cx,
+            );
+            return;
+        }
+        if is_forbidden_app_rule(&rule) {
+            window.push_notification(
+                Notification::warning("不能把 leinux / lgd 自身加入加速列表"),
+                cx,
+            );
+            return;
+        }
+        if self
+            .selected_apps
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&rule))
+        {
+            window.push_notification(Notification::info("该应用已在列表中"), cx);
+            return;
+        }
+        self.selected_apps.push(rule);
+        self.refresh_running_selection();
+        self.save_app_settings();
+        cx.notify();
+    }
+
+    fn toggle_running_app(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(app) = self.running_apps.iter().find(|a| a.name == name).cloned() else {
+            return;
+        };
+        if let Some(idx) = self
+            .selected_apps
+            .iter()
+            .position(|r| r.eq_ignore_ascii_case(&app.name))
+        {
+            self.selected_apps.remove(idx);
+        } else if let Some(idx) = self
+            .selected_apps
+            .iter()
+            .position(|r| app_rule_matches(r, &app))
+        {
+            self.selected_apps.remove(idx);
+        } else {
+            self.selected_apps.push(app.name.clone());
+        }
+        self.refresh_running_selection();
+        self.save_app_settings();
+        cx.notify();
+    }
+
+    fn remove_app_rule(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.selected_apps.len() {
+            self.selected_apps.remove(idx);
+            self.refresh_running_selection();
+            self.save_app_settings();
+            cx.notify();
+        }
+    }
+
+    fn open_apps_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.app_query.clear();
+        self.app_search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.apps_loaded = false;
+        self.page = Page::Apps;
+        self.focus_handle.focus(window, cx);
+        self.send(WorkerTask::get_apps());
+        cx.notify();
+    }
+
+    fn switch_accel_scope(
+        &mut self,
+        scope: AccelScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.accel_scope == scope {
+            return;
+        }
+        if scope == AccelScope::Apps && self.selected_apps.is_empty() {
+            self.page = Page::Apps;
+            self.apps_loaded = false;
+            self.focus_handle.focus(window, cx);
+            self.send(WorkerTask::get_apps());
+            window.push_notification(Notification::info("请先添加要加速的应用"), cx);
+            cx.notify();
+            return;
+        }
+        self.accel_scope = scope;
+        self.save_app_settings();
+        if self.snap.is_accelerating && !self.snap.active_area.is_empty() {
+            self.send(
+                WorkerTask::post(
+                    "/api/acc/start",
+                    json!({
+                        "area": self.snap.active_area,
+                        "recover": false,
+                        "scope": scope.as_str(),
+                    }),
+                    8000,
+                )
+                .check(CheckMode::OkBool, "切换加速范围失败"),
+            );
+        }
+        cx.notify();
     }
 
     fn apply_snapshot(
@@ -515,10 +809,11 @@ impl AppView {
 
     fn start_area(&mut self, area: String, name: &str, cx: &mut Context<Self>) {
         self.set_busy(BusyOp::Starting, name, cx);
+        let scope = self.accel_scope.as_str();
         self.send(
             WorkerTask::post(
                 "/api/acc/start",
-                json!({"area": area, "recover": true}),
+                json!({"area": area, "recover": true, "scope": scope}),
                 12000,
             )
             .check(CheckMode::OkBool, "启动加速失败，请检查守护服务状态")
@@ -639,6 +934,11 @@ impl AppView {
 
     fn on_main_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_acc = self.snap.is_accelerating;
+        if !is_acc && self.accel_scope == AccelScope::Apps && self.selected_apps.is_empty() {
+            self.open_apps_page(window, cx);
+            window.push_notification(Notification::info("请先选择要加速的应用"), cx);
+            return;
+        }
         let picked = self
             .profiles
             .iter()
@@ -728,6 +1028,7 @@ impl AppView {
         let title = match self.page {
             Page::Main => "Leinux",
             Page::Regions => "选择加速区服",
+            Page::Apps => "加速应用",
             Page::Settings => "首选项",
         };
         h_flex()
@@ -830,10 +1131,16 @@ impl AppView {
                 (secs % 3600) / 60,
                 secs % 60
             );
-            let sub = if self.snap.scoped_procs > 0 {
-                format!("{name} · 进程专享 · {hms}")
-            } else {
+            let mode = match self.snap.accel_scope.as_str() {
+                "apps" => "仅所选应用",
+                "process" => "进程专享",
+                "global" => "全局",
+                _ => "",
+            };
+            let sub = if mode.is_empty() {
                 format!("{name} · {hms}")
+            } else {
+                format!("{name} · {mode} · {hms}")
             };
             (
                 "已加速".to_string(),
@@ -1023,8 +1330,13 @@ impl AppView {
                 self.snap.udp_6066.clone()
             }
         } else if self.snap.scoped_procs > 0 {
+            let scoped_label = if self.snap.accel_scope == "apps" {
+                "仅所选应用"
+            } else {
+                "进程专享"
+            };
             format!(
-                "进程专享 · {} · {}",
+                "{scoped_label} · {} · {}",
                 self.snap.traffic_iface, self.snap.udp_6066
             )
         } else {
@@ -1124,8 +1436,74 @@ impl AppView {
                     .gap(px(14.))
                     .child(self.render_hero(cx))
                     .child(self.render_region_card(cx))
+                    .child(self.render_scope_card(cx))
                     .child(self.render_connection_card(cx))
                     .child(self.render_account_card(cx)),
+            )
+    }
+
+    fn render_scope_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let app_mode = self.accel_scope == AccelScope::Apps;
+        let count = self.selected_apps.len();
+        let subtitle = if app_mode {
+            "开启：列表内的进程树走加速，其它应用直连"
+        } else {
+            "关闭：全局加速，所有符合条件的流量走加速"
+        };
+        section_card(cx)
+            .child(card_title("加速范围", cx))
+            .child(action_row(
+                "仅加速所选应用",
+                subtitle,
+                Switch::new("app-scope-switch")
+                    .checked(app_mode)
+                    .accessibility_label("仅加速所选应用")
+                    .on_change(cx.listener(|this, checked, window, cx| {
+                        let scope = if *checked {
+                            AccelScope::Apps
+                        } else {
+                            AccelScope::Global
+                        };
+                        this.switch_accel_scope(scope, window, cx);
+                    })),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .id("open-apps")
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("应用列表，已选 {count} 个应用"))
+                    .w_full()
+                    .gap(px(12.))
+                    .p(px(2.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_apps_page(window, cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("应用列表"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("已选 {count} 个 · 点击管理")),
+                            ),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(16.))
+                            .text_color(cx.theme().muted_foreground),
+                    ),
             )
     }
 
@@ -1310,6 +1688,211 @@ impl AppView {
                     .w_full()
                     .overflow_y_scroll()
                     .child(list),
+            )
+    }
+
+    fn render_apps(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.app_query.trim().to_ascii_lowercase();
+        let filtered: Vec<&RunningApp> = self
+            .running_apps
+            .iter()
+            .filter(|a| {
+                query.is_empty()
+                    || a.name.to_ascii_lowercase().contains(&query)
+                    || a.cmdline.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        let mut selected_card = section_card(cx).child(card_title("已选应用", cx));
+        if self.selected_apps.is_empty() {
+            selected_card = selected_card.child(
+                div()
+                    .py(px(8.))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("还没有选择应用。可以勾选下方运行中的应用，或手动添加进程名/关键词。"),
+            );
+        } else {
+            for (idx, rule) in self.selected_apps.iter().enumerate() {
+                selected_card =
+                    selected_card.child(
+                        h_flex()
+                            .id(format!("selected-app-{idx}"))
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_value(rule.clone())
+                            .w_full()
+                            .justify_between()
+                            .gap_3()
+                            .py(px(6.))
+                            .child(
+                                v_flex().flex_1().min_w_0().gap(px(1.)).child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(rule.clone()),
+                                ),
+                            )
+                            .child(
+                                Button::new(format!("remove-app-{idx}"))
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .tooltip("移除")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_app_rule(idx, cx)
+                                    })),
+                            ),
+                    );
+            }
+        }
+
+        let mut running_card = section_card(cx)
+            .child(card_title("正在运行的应用", cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pb(px(6.))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.app_search)
+                                .cleanable(true)
+                                .aria_label("搜索运行中的应用"),
+                        ),
+                    )
+                    .child(
+                        Button::new("refresh-apps")
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("刷新")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apps_loaded = false;
+                                this.send(WorkerTask::get_apps());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if !self.apps_loaded {
+            running_card = running_card.child(
+                div()
+                    .py(px(16.))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("正在读取运行中的应用…"),
+            );
+        } else if filtered.is_empty() {
+            running_card = running_card.child(
+                div()
+                    .py(px(16.))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("没有匹配的运行中应用"),
+            );
+        } else {
+            for app in filtered {
+                let selected = app.selected;
+                let name = app.name.clone();
+                let short_cmd = short_text(&app.cmdline, 90);
+                running_card = running_card.child(
+                    h_flex()
+                        .id(format!("running-app-{}", app.name))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(format!(
+                            "{}，{}",
+                            app.name,
+                            if selected { "已选" } else { "未选" }
+                        ))
+                        .w_full()
+                        .justify_between()
+                        .gap(px(10.))
+                        .px(px(8.))
+                        .py(px(8.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_running_app(name.clone(), cx)
+                        }))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(app.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .text_ellipsis()
+                                        .overflow_hidden()
+                                        .child(short_cmd),
+                                ),
+                        )
+                        .child(
+                            Icon::new(if selected {
+                                IconName::Check
+                            } else {
+                                IconName::Plus
+                            })
+                            .size(px(16.))
+                            .text_color(if selected {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("apps-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(560.))
+                    .mx_auto()
+                    .p(px(20.))
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("列表中的进程及其子进程走加速，其它应用直连。支持进程名、可执行文件或命令行关键词；Steam/Proton 游戏建议添加 WowClassic.exe、capy-launcher.exe 或关键词 capybara。"),
+                    )
+                    .child(
+                        section_card(cx)
+                            .child(card_title("手动添加", cx))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .child(
+                                        div().flex_1().child(
+                                            Input::new(&self.app_input)
+                                                .cleanable(true)
+                                                .aria_label("添加应用"),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("apply-app-input")
+                                            .label("添加")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.apply_app_input(window, cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(selected_card)
+                    .child(running_card),
             )
     }
 
@@ -1576,6 +2159,7 @@ impl Render for AppView {
             .child(match self.page {
                 Page::Main => self.render_main(cx).into_any_element(),
                 Page::Regions => self.render_regions(cx).into_any_element(),
+                Page::Apps => self.render_apps(cx).into_any_element(),
                 Page::Settings => self.render_settings(cx).into_any_element(),
             })
     }
