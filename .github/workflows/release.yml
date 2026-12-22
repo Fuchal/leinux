@@ -28,7 +28,7 @@ jobs:
 
       - name: Install toolchain and GitHub CLI
         run: |
-          pacman -Syu --noconfirm --needed git github-cli gtk4 libadwaita rust pkgconf
+          pacman -Syu --noconfirm --needed git github-cli rust pkgconf libxkbcommon wayland fontconfig freetype2
 
       - name: Cache Cargo registry and target
         uses: actions/cache@v6

@@ -1,8 +1,8 @@
 [package]
 name = "leinux"
-version = "0.2.27"
+version = "0.2.28"
 edition = "2021"
-description = "Native GTK4 GUI, CLI, and daemon for Leigod Accelerator on Linux"
+description = "Native GPUI GUI, CLI, and daemon for Leigod Accelerator on Linux"
 license = "MIT"
 
 [[bin]]
@@ -10,8 +10,7 @@ name = "leinux"
 path = "src/main.rs"
 
 [dependencies]
-gtk4 = { version = "0.9", features = ["v4_12"] }
-adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }
+gpui-kit = { version = "1", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads"] }
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

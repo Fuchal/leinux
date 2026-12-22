@@ -10,13 +10,15 @@
 
 ## 🚀 Introduction
 
-Leinux is a lightweight, modern, native x86_64 Linux client for Leigod Accelerator built with Rust, GTK4, and libadwaita. It combines a native GNOME desktop interface, the `lgd` command-line tool, and a `cgroup v2` policy-routing daemon into a single ~1.5 MB binary.
+Leinux is a lightweight, modern, native x86_64 Linux client for Leigod Accelerator built with Rust and GPUI (`gpui-kit` / `gpui-component`). It combines a native GPUI desktop interface, the `lgd` command-line tool, and a `cgroup v2` policy-routing daemon into a single ~38 MB binary.
+
+> The current `gpui-ui` branch is an experimental UI rewrite: the control window has been migrated from GTK4/libadwaita to GPUI and currently enables the Wayland backend only. The background daemon, CLI, and per-process acceleration logic are unchanged.
 
 Beyond one-click global acceleration, Leinux integrates directly with Steam Launch Options (`lgd %command%`) to isolate acceleration strictly to target game process trees, automatically resuming and pausing paid account time alongside game lifecycles.
 
 ## ✨ Features
 
-- 🪶 **Lightweight native experience** — rendered natively with GTK4 and libadwaita 1.7. No Electron. No WebView shell. `0.0%` idle background CPU usage.
+- 🪶 **Native GPU-rendered experience** — rendered natively with GPUI (`gpui-kit` + `gpui-component`). No Electron. No WebView shell.
 - 🎮 **Steam & CLI process isolation** — add `lgd %command%` to Steam Launch Options (or run any command via `lgd [-a area] <cmd...>`) to route only the target process tree (including Proton/Wine child processes) via kernel `cgroup v2`, with zero memory injection or anti-cheat risk.
 - ⏱️ **Automatic time management** — resumes official Leigod account hours on launch and automatically tears down the tunnel and pauses hours on game exit, manual stop, or system shutdown (`SIGTERM`).
 - 🌐 **Dual-engine popup login** — one-click login popup compatible with both Chromium-based and Firefox-based browsers (including Flatpak editions), performing bare-metal device binding and automatic token renewal without the mobile app.
@@ -40,7 +42,7 @@ lgd -a jp %command%
 
 | Command | Description |
 | --- | --- |
-| `lgd` | Start background services if needed and open the native GTK4 control window. |
+| `lgd` | Start background services if needed and open the native GPUI control window. |
 | `lgd [-a AREA] <CMD...>` | Run a command inside an isolated `cgroup v2` tunnel and pause account hours on exit. |
 | `lgd --login` | Open the official browser popup to sign in, bind hardware, and sync credentials. |
 | `lgd --list` | List all cloud-synced regions and node counts grouped by continent. |

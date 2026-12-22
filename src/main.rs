@@ -1,3 +1,5 @@
+#![allow(unused_features)]
+
 mod daemon;
 mod gui;
 mod login;
@@ -82,7 +84,7 @@ fn ensure_services() {
 fn print_help() {
     println!(
         "用法: lgd [选项]  或  lgd [-a 区服] <程序命令...>
-  (无参数)             自动拉起后台服务并打开原生 GTK4 控制面板
+  (无参数)             自动拉起后台服务并打开原生 GPUI 控制面板
   [-a 区服] <命令...>  按进程树专享加速运行程序，退出自动暂停时长 (Steam: lgd %command%)
   --login              弹出官方登录小窗口并完成设备绑定与凭证保存
   --start [AREA]       恢复时长并启动加速 (省略则沿用上次区服)

@@ -14,13 +14,13 @@ XDB_SHA256="3536000ee9eb3997538cb37a14f90d571979734c48b23b8d548eceac16666273"
 [ "$(uname -m)" = "x86_64" ] || { echo "[ERROR] 仅支持 x86_64 架构" >&2; exit 1; }
 
 if command -v apt-get >/dev/null 2>&1; then
-    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl iproute2 ipset iptables procps libgtk-4-1 libadwaita-1-0
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl iproute2 ipset iptables procps libxkbcommon0 libwayland-client0 libfontconfig1 libfreetype6 libvulkan1
 elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y ca-certificates curl iproute ipset iptables procps-ng gtk4 libadwaita
+    dnf install -y ca-certificates curl iproute ipset iptables procps-ng libxkbcommon wayland-libs-client fontconfig freetype vulkan-loader
 elif command -v pacman >/dev/null 2>&1; then
-    pacman -S --noconfirm --needed ca-certificates curl iproute2 ipset iptables procps-ng gtk4 libadwaita
+    pacman -S --noconfirm --needed ca-certificates curl iproute2 ipset iptables procps-ng libxkbcommon wayland fontconfig freetype2 vulkan-icd-loader
 elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install ca-certificates curl iproute2 ipset iptables procps gtk4 libadwaita
+    zypper --non-interactive install ca-certificates curl iproute2 ipset iptables procps libxkbcommon0 libwayland-client0 fontconfig libfreetype6 libvulkan1
 fi
 
 tmp_dir=$(mktemp -d)
@@ -43,7 +43,7 @@ else
     fi
     if [ -z "$LEINUX_BIN" ] || [ ! -x "$LEINUX_BIN" ]; then
         command -v cargo >/dev/null 2>&1 || { echo "[ERROR] 无法下载预编译包且本机未安装 cargo" >&2; exit 1; }
-        echo "[INFO] 正在本地编译 Leinux (Rust + GTK4)..."
+        echo "[INFO] 正在本地编译 Leinux (Rust + GPUI)..."
         (cd "$SCRIPT_DIR" && cargo build --release)
         LEINUX_BIN="$SCRIPT_DIR/target/release/leinux"
     fi
@@ -96,4 +96,4 @@ install -Dm644 "$ASSETS_DIR/system/leinux.service" /etc/systemd/system/leinux.se
 systemctl daemon-reload
 systemctl enable --now leinux-core.service leinux.service
 
-echo "[INFO] Leinux 安装完成！可在终端输入 'lgd' (或 'leinux') 打开原生 GTK4 控制面板或查看 'lgd --help'。"
+echo "[INFO] Leinux 安装完成！可在终端输入 'lgd' (或 'leinux') 打开原生 GPUI 控制面板或查看 'lgd --help'。"

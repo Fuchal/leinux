@@ -1,0 +1,14 @@
+# GPUI 0.3.0 currently uses two standard-library features that are not yet
+# stable in Rust 1.99 (`drop_guard` and `trim_prefix_suffix`). Keep the stable
+# toolchain usable on this experimental branch without modifying the system
+# Rust installation. `RUST_FONTCONFIG_DLOPEN` lets fontconfig be loaded at
+# runtime so a fontconfig development package is not required to build.
+[env]
+RUSTC_BOOTSTRAP = "1"
+RUST_FONTCONFIG_DLOPEN = "1"
+
+[build]
+rustflags = [
+    "-Zcrate-attr=feature(drop_guard)",
+    "-Zcrate-attr=feature(trim_prefix_suffix)",
+]

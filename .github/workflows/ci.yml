@@ -25,9 +25,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Rust and GTK4 / libadwaita toolchain
+      - name: Install Rust and GPUI toolchain
         run: |
-          pacman -Syu --noconfirm --needed gtk4 libadwaita rust pkgconf
+          pacman -Syu --noconfirm --needed rust pkgconf libxkbcommon wayland fontconfig freetype2
 
       - name: Cache Cargo registry and target
         uses: actions/cache@v6
