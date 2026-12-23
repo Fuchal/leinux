@@ -7,8 +7,10 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     notification::Notification,
+    spinner::Spinner,
     switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Theme, WindowExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Theme,
+    WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -2317,7 +2319,7 @@ impl LaunchView {
             LaunchViewMode::UseSystem { .. } => {
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(1200))
+                        .timer(Duration::from_millis(900))
                         .await;
                     let _ = this.update_in(cx, |this, _window, cx| {
                         if let Err(error) = gui_install::exec_system_gui() {
@@ -2381,35 +2383,23 @@ impl Render for LaunchView {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
 
-        let (icon, title, description, show_update, show_open, show_error) = match &self.mode {
-                LaunchViewMode::UseSystem {
-                    system_version,
-                    system_is_newer,
-                    current_version,
-                } => {
-                    let title = if *system_is_newer {
-                        "使用系统 Leinux"
-                    } else {
-                        "系统已安装 Leinux"
-                    };
-                    let description = if *system_is_newer {
-                        format!(
-                            "检测到系统 /usr/bin/leinux 版本为 {system_version}，高于当前程序的 {current_version}。将关闭当前窗口并打开系统版本。"
-                        )
-                    } else {
-                        format!(
-                            "当前系统已安装 Leinux {system_version}，与当前程序版本一致。将关闭当前窗口并打开系统版本。"
-                        )
-                    };
-                    (
-                        IconName::HardDrive,
-                        title.to_string(),
-                        description,
-                        false,
-                        true,
-                        true,
-                    )
-                }
+        if let LaunchViewMode::UseSystem {
+            system_version,
+            system_is_newer,
+            current_version,
+        } = &self.mode
+        {
+            return render_launch_loading(
+                self,
+                system_version,
+                *system_is_newer,
+                current_version,
+                cx,
+            );
+        }
+
+        let (icon, title, description, show_update, show_error) = match &self.mode {
+            LaunchViewMode::UseSystem { .. } => unreachable!(),
                 LaunchViewMode::UpdateSystem {
                     system_version,
                     current_version,
@@ -2425,7 +2415,6 @@ impl Render for LaunchView {
                         "更新系统 Leinux".to_string(),
                         description,
                         true,
-                        false,
                         true,
                     )
                 }
@@ -2435,7 +2424,6 @@ impl Render for LaunchView {
                     format!(
                         "未检测到 /usr/bin/leinux。请先运行项目中的 install.sh 完成系统安装，再重新打开 Leinux。当前程序版本为 {current_version}。"
                     ),
-                    false,
                     false,
                     false,
                 ),
@@ -2455,8 +2443,6 @@ impl Render for LaunchView {
             } else {
                 "系统授权更新并启动"
             }
-        } else if show_open {
-            "打开系统版本"
         } else {
             "退出"
         };
@@ -2467,12 +2453,6 @@ impl Render for LaunchView {
                 .loading(busy)
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, window, cx| this.start_update(window, cx)))
-                .into_any_element()
-        } else if show_open {
-            Button::new("launch-system-version")
-                .label(action_label)
-                .primary()
-                .on_click(cx.listener(|this, _, _, cx| this.open_system_now(cx)))
                 .into_any_element()
         } else {
             Button::new("close-launch-view")
@@ -2609,7 +2589,7 @@ impl Render for LaunchView {
                                     .w_full()
                                     .justify_end()
                                     .gap_2()
-                                    .when(show_open || (show_update && !busy), |el| {
+                                    .when(show_update && !busy, |el| {
                                         el.child(
                                             Button::new("close-launch-view")
                                                 .label("退出")
@@ -2620,7 +2600,145 @@ impl Render for LaunchView {
                             ),
                     ),
             )
+            .into_any_element()
     }
+}
+
+fn render_launch_loading(
+    view: &LaunchView,
+    system_version: &str,
+    system_is_newer: bool,
+    current_version: &str,
+    cx: &mut Context<LaunchView>,
+) -> AnyElement {
+    let error = view.error.as_deref();
+    let status = if error.is_some() {
+        "无法打开系统 Leinux"
+    } else if system_is_newer {
+        "正在打开系统版本…"
+    } else {
+        "正在打开系统 Leinux…"
+    };
+    let subtitle = if system_is_newer {
+        format!(
+            "检测到较新的系统 Leinux {system_version}，正在切换到系统版本（当前 {current_version}）"
+        )
+    } else {
+        format!("系统已安装 Leinux {system_version}，正在切换到系统版本（当前 {current_version}）")
+    };
+
+    v_flex()
+        .size_full()
+        .bg(cx.theme().background)
+        .text_color(cx.theme().foreground)
+        .track_focus(&view.focus_handle)
+        .on_action(|_: &CloseWindow, window, _| {
+            window.remove_window();
+        })
+        .on_action(|_: &Quit, _, cx| {
+            cx.quit();
+        })
+        .child(
+            h_flex()
+                .flex_1()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .child(
+                    v_flex()
+                        .id("launch-loading-view")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label("正在打开系统 Leinux")
+                        .items_center()
+                        .gap(px(12.))
+                        .when(error.is_none(), |el| {
+                            el.child(
+                                h_flex()
+                                    .size(px(44.))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_lg()
+                                    .bg(cx.theme().primary.opacity(0.12))
+                                    .child(
+                                        Spinner::new().with_size(px(26.)).color(cx.theme().primary),
+                                    ),
+                            )
+                        })
+                        .when(error.is_some(), |el| {
+                            el.child(
+                                Icon::new(IconName::CircleAlert)
+                                    .size(px(30.))
+                                    .text_color(cx.theme().danger),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(status),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(subtitle),
+                        )
+                        .when_some(error, |el, error| {
+                            el.child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(380.))
+                                    .gap(px(10.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_start()
+                                            .gap(px(8.))
+                                            .p_3()
+                                            .rounded_lg()
+                                            .bg(cx.theme().danger.opacity(0.12))
+                                            .border_1()
+                                            .border_color(cx.theme().danger.opacity(0.45))
+                                            .child(
+                                                Icon::new(IconName::CircleAlert)
+                                                    .flex_none()
+                                                    .size(px(16.))
+                                                    .text_color(cx.theme().danger),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().danger)
+                                                    .child(short_text(error, 280)),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("launch-system-version")
+                                                    .label("重试打开系统版本")
+                                                    .primary()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_system_now(cx)
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("close-launch-view")
+                                                    .label("退出")
+                                                    .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                                            ),
+                                    ),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
 }
 
 fn configure_gpui(cx: &mut App, with_settings_shortcut: bool) {
@@ -2725,11 +2843,16 @@ fn open_main_gui() {
 }
 
 fn open_launch_gui(mode: LaunchViewMode) {
+    let (window_size, min_size) = if matches!(mode, LaunchViewMode::UseSystem { .. }) {
+        (size(px(360.), px(220.)), size(px(320.), px(180.)))
+    } else {
+        (size(px(520.), px(420.)), size(px(420.), px(320.)))
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             configure_gpui(cx, false);
-            let bounds = Bounds::centered(None, size(px(520.), px(420.)), cx);
+            let bounds = Bounds::centered(None, window_size, cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -2737,7 +2860,7 @@ fn open_launch_gui(mode: LaunchViewMode) {
                     ..Default::default()
                 }),
                 app_id: Some(APP_ID.into()),
-                window_min_size: Some(size(px(420.), px(320.))),
+                window_min_size: Some(min_size),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
