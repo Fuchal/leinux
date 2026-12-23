@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -17,6 +18,18 @@ const SYMBOLIC_ICON_FILE_NAME: &str = "io.github.asabalazy.leinux-symbolic.svg";
 const ICON_BYTES: &[u8] = include_bytes!("../assets/desktop/icons/io.github.asabalazy.leinux.svg");
 const SYMBOLIC_ICON_BYTES: &[u8] =
     include_bytes!("../assets/desktop/icons/io.github.asabalazy.leinux-symbolic.svg");
+const PKEXEC_BIN: &str = "/usr/bin/pkexec";
+const SYSTEM_UPDATE_SCRIPT: &str = r#"set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+tmp="$(mktemp /usr/bin/.leinux.new.XXXXXX)"
+cleanup() { rm -f "$tmp"; }
+trap cleanup EXIT HUP INT TERM
+install -Dm755 "$1" "$tmp"
+mv -f "$tmp" /usr/bin/leinux
+echo LEINUX_BIN_UPDATED
+trap - EXIT HUP INT TERM
+systemctl restart leinux.service leinux-core.service
+"#;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -93,10 +106,97 @@ pub enum LaunchPlan {
 }
 
 pub fn install_current_binary() -> Result<InstalledGui, String> {
-    let source = env::current_exe().map_err(|e| format!("无法确定当前程序位置：{e}"))?;
-    let source = fs::canonicalize(&source).unwrap_or(source);
+    let source = current_binary_source()?;
     let paths = InstallPaths::discover()?;
     install_binary_to(&source, &paths, env!("CARGO_PKG_VERSION"))
+}
+
+pub fn update_system_daemon() -> Result<(), String> {
+    let source = current_binary_source()?;
+    run_system_update_command(&pkexec_program(), &source)
+}
+
+fn current_binary_source() -> Result<PathBuf, String> {
+    let source = env::current_exe().map_err(|e| format!("无法确定当前程序位置：{e}"))?;
+    Ok(fs::canonicalize(&source).unwrap_or(source))
+}
+
+fn pkexec_program() -> PathBuf {
+    for candidate in ["/usr/bin/pkexec", "/bin/pkexec"] {
+        if Path::new(candidate).is_file() {
+            return PathBuf::from(candidate);
+        }
+    }
+    PathBuf::from(PKEXEC_BIN)
+}
+
+fn system_update_args(source: &Path) -> Vec<OsString> {
+    vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        SYSTEM_UPDATE_SCRIPT.into(),
+        "leinux-system-update".into(),
+        source.as_os_str().to_os_string(),
+    ]
+}
+
+fn run_system_update_command(pkexec: &Path, source: &Path) -> Result<(), String> {
+    let output = Command::new(pkexec)
+        .args(system_update_args(source))
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|error| format!("无法启动 pkexec 系统授权：{error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(describe_pkexec_failure(
+        &stderr,
+        &stdout,
+        output.status.code(),
+    ))
+}
+
+fn describe_pkexec_failure(stderr: &str, stdout: &str, exit_code: Option<i32>) -> String {
+    let stderr = stderr.trim();
+    let stdout = stdout.trim();
+    let combined = if stderr.is_empty() { stdout } else { stderr };
+    let lower = combined.to_ascii_lowercase();
+    let detail = combined
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    let detail: String = detail.chars().take(240).collect();
+    if stdout.contains("LEINUX_BIN_UPDATED") {
+        return if detail.is_empty() {
+            "系统二进制已更新，但重启 Leinux 服务失败".into()
+        } else {
+            format!("系统二进制已更新，但重启 Leinux 服务失败：{detail}")
+        };
+    }
+    if lower.contains("no authentication agent")
+        || lower.contains("could not find a graphical authentication agent")
+    {
+        return "当前会话没有可用的系统授权代理（Polkit agent），无法弹出系统授权窗口".into();
+    }
+    if exit_code == Some(126) || lower.contains("request dismissed") {
+        return "系统授权已取消，系统服务未更新".into();
+    }
+    if exit_code == Some(127)
+        || lower.contains("not authorized")
+        || lower.contains("authentication failed")
+    {
+        return "系统授权失败或未通过，系统服务未更新".into();
+    }
+    if detail.is_empty() {
+        "系统服务更新失败，请检查系统授权或系统日志".into()
+    } else {
+        format!("系统服务更新失败：{detail}")
+    }
 }
 
 fn install_binary_to(
@@ -552,6 +652,62 @@ mod tests {
         assert_eq!(
             desktop_exec_arg(Path::new("/tmp/a b/\"$`%\\leinux")).unwrap(),
             r#""/tmp/a b/\"\$\`%%\\leinux""#
+        );
+    }
+
+    #[test]
+    fn system_update_uses_pkexec_with_positional_source() {
+        let source = Path::new("/home/chen/.local/opt/leinux-gui/leinux");
+        let args = system_update_args(source);
+        assert_eq!(args[0], "/bin/sh");
+        assert_eq!(args[1], "-c");
+        assert_eq!(args[2], SYSTEM_UPDATE_SCRIPT);
+        assert!(SYSTEM_UPDATE_SCRIPT.contains("install -Dm755 \"$1\" \"$tmp\""));
+        assert!(SYSTEM_UPDATE_SCRIPT.contains("/usr/bin/leinux"));
+        assert_eq!(args.last().unwrap(), source.as_os_str());
+
+        let temp = TempDir::new("pkexec-run");
+        let source = temp.path().join("leinux source $1");
+        fs::write(&source, b"source").unwrap();
+        let args_file = temp.path().join("args.txt");
+        let fake_pkexec = temp.path().join("fake-pkexec");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            args_file.display()
+        );
+        fs::write(&fake_pkexec, script).unwrap();
+        fs::set_permissions(&fake_pkexec, fs::Permissions::from_mode(0o755)).unwrap();
+
+        run_system_update_command(&fake_pkexec, &source).unwrap();
+
+        let args = fs::read_to_string(&args_file).unwrap();
+        assert!(args.contains(source.to_str().unwrap()), "{args}");
+        assert!(args.contains("/bin/sh"), "{args}");
+    }
+
+    #[test]
+    fn maps_pkexec_failures_to_actionable_messages() {
+        assert_eq!(
+            describe_pkexec_failure(
+                "Error executing command as another user: Request dismissed",
+                "",
+                Some(126)
+            ),
+            "系统授权已取消，系统服务未更新"
+        );
+        assert!(describe_pkexec_failure(
+            "Failed to restart leinux.service",
+            "LEINUX_BIN_UPDATED\n",
+            Some(1)
+        )
+        .contains("系统二进制已更新"));
+        assert_eq!(
+            describe_pkexec_failure("", "", Some(127)),
+            "系统授权失败或未通过，系统服务未更新"
+        );
+        assert_eq!(
+            describe_pkexec_failure("No authentication agent found", "", Some(127)),
+            "当前会话没有可用的系统授权代理（Polkit agent），无法弹出系统授权窗口"
         );
     }
 }

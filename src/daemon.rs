@@ -78,6 +78,7 @@ fn build_daemon_snapshot(known_rev: u64, include_account: bool) -> DaemonSnapsho
         tx_bytes,
         udp_6066: probe_udp_6066().into(),
         version: ini.version,
+        leinux_version: env!("CARGO_PKG_VERSION").to_string(),
         is_accelerating: acc.is_accelerating,
         accel_scope: if acc.is_accelerating {
             if is_app_mode() {

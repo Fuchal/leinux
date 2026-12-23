@@ -14,6 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::cmp::Ordering;
 use std::env;
 use std::path::Path;
 use std::process::Command;
@@ -34,6 +35,7 @@ enum BusyOp {
     LoginPopup,
     RefreshNodes,
     RestartService,
+    SystemUpdate,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +61,7 @@ struct WorkerTask {
     snapshot_after: bool,
     fetch_apps: bool,
     restart_services: bool,
+    system_update: bool,
 }
 
 impl WorkerTask {
@@ -77,6 +80,7 @@ impl WorkerTask {
             snapshot_after: true,
             fetch_apps: false,
             restart_services: false,
+            system_update: false,
         }
     }
 
@@ -95,6 +99,7 @@ impl WorkerTask {
             snapshot_after: false,
             fetch_apps: true,
             restart_services: false,
+            system_update: false,
         }
     }
 
@@ -113,6 +118,26 @@ impl WorkerTask {
             snapshot_after: false,
             fetch_apps: false,
             restart_services: true,
+            system_update: false,
+        }
+    }
+
+    fn update_system_daemon() -> Self {
+        Self {
+            method: "",
+            path: "",
+            body: Value::Null,
+            timeout_ms: 0,
+            check: CheckMode::None,
+            busy: None,
+            refresh_acct: false,
+            reset_rev: false,
+            ok_toast: None,
+            err_toast: "",
+            snapshot_after: false,
+            fetch_apps: false,
+            restart_services: false,
+            system_update: true,
         }
     }
 
@@ -155,6 +180,7 @@ enum WorkerEvent {
     Apps(Box<Value>),
     AppsError(String),
     ServiceRestarted { ok: bool, detail: String },
+    SystemUpdated { ok: bool, detail: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -265,6 +291,25 @@ fn run_worker_task(t: WorkerTask, evt_tx: &mpsc::Sender<WorkerEvent>, known_rev:
             let _ = evt_tx.send(WorkerEvent::Toast(msg));
         }
     };
+    if t.system_update {
+        let result = gui_install::update_system_daemon();
+        let (ok, detail) = match result {
+            Ok(()) => (true, String::new()),
+            Err(error) => (false, error),
+        };
+        let _ = evt_tx.send(WorkerEvent::SystemUpdated { ok, detail });
+        if ok {
+            for _ in 0..20 {
+                if let Some(snap) = fetch_snapshot(*known_rev, false) {
+                    *known_rev = snap.profiles_rev;
+                    let _ = evt_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+        return;
+    }
     if t.restart_services {
         let result = Command::new("systemctl")
             .args([
@@ -600,6 +645,25 @@ impl AppView {
                                 }
                                 cx.notify();
                             }
+                            WorkerEvent::SystemUpdated { ok, detail } => {
+                                this.clear_busy(BusyOp::SystemUpdate);
+                                if ok {
+                                    window.push_notification(
+                                        Notification::success("系统 Leinux 服务已更新并重启"),
+                                        cx,
+                                    );
+                                    this.send(WorkerTask::get_apps());
+                                } else {
+                                    let detail = short_text(detail.trim(), 180);
+                                    let msg = if detail.is_empty() {
+                                        "更新系统 Leinux 服务失败".to_string()
+                                    } else {
+                                        format!("更新系统 Leinux 服务失败：{detail}")
+                                    };
+                                    window.push_notification(Notification::warning(msg), cx);
+                                }
+                                cx.notify();
+                            }
                         }
                     }
                     if had_events || (tick_notify && this.started_at.is_some()) {
@@ -686,7 +750,7 @@ impl AppView {
             if !payload.error.trim().is_empty() {
                 self.apps_loaded = true;
                 self.apps_error = Some(format!(
-                    "后台服务不支持应用列表（{}）。请更新 /usr/bin/leinux 并在首选项里重启服务。",
+                    "后台服务不支持应用列表（{}）。请点击“系统授权更新”更新 /usr/bin/leinux 并重启服务。",
                     short_text(payload.error.trim(), 120)
                 ));
                 cx.notify();
@@ -705,7 +769,7 @@ impl AppView {
     fn apply_apps_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.apps_loaded = true;
         self.apps_error = Some(format!(
-            "无法读取应用列表：{}。请确认 Leinux 服务正在运行，且 /usr/bin/leinux 已更新。",
+            "无法读取应用列表：{}。请确认 Leinux 服务正在运行，或点击“系统授权更新”更新 /usr/bin/leinux。",
             short_text(error.trim(), 120)
         ));
         cx.notify();
@@ -1111,6 +1175,14 @@ impl AppView {
         self.send(WorkerTask::restart_services());
     }
 
+    fn request_system_update(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy(BusyOp::SystemUpdate) {
+            return;
+        }
+        self.set_busy(BusyOp::SystemUpdate, "系统授权", cx);
+        self.send(WorkerTask::update_system_daemon());
+    }
+
     fn repair_device(&mut self) {
         self.send(
             WorkerTask::post("/api/device/repair", json!({}), 6000)
@@ -1198,7 +1270,8 @@ impl AppView {
         let can_op = self.connected
             && self.snap.service_active
             && !self.profiles.is_empty()
-            && !self.is_busy(BusyOp::RestartService);
+            && !self.is_busy(BusyOp::RestartService)
+            && !self.is_busy(BusyOp::SystemUpdate);
 
         let (title, sub, active, btn_label, btn_loading, btn_enabled, btn_danger) = if busy_start {
             (
@@ -1988,10 +2061,26 @@ impl AppView {
                                 .aria_value(error.clone())
                                 .border_color(cx.theme().danger)
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().danger)
-                                        .child(error.clone()),
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().danger)
+                                                .child(error.clone()),
+                                        )
+                                        .child(
+                                            Button::new("update-system-from-apps")
+                                                .label("系统授权更新")
+                                                .primary()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.request_system_update(cx)
+                                                })),
+                                        ),
                                 ),
                         )
                     })
@@ -2050,6 +2139,31 @@ impl AppView {
         let login_busy = self.is_busy(BusyOp::LoginPopup);
         let refresh_busy = self.is_busy(BusyOp::RefreshNodes);
         let restart_busy = self.is_busy(BusyOp::RestartService);
+        let system_update_busy = self.is_busy(BusyOp::SystemUpdate);
+        let daemon_version = self.snap.leinux_version.trim();
+        let system_update_subtitle = if daemon_version.is_empty() {
+            format!(
+                "系统 /usr/bin/leinux 版本未知（可能过旧）。通过系统 polkit 授权更新到 {} 并重启服务",
+                env!("CARGO_PKG_VERSION")
+            )
+        } else {
+            match gui_install::version_cmp(daemon_version, env!("CARGO_PKG_VERSION")) {
+                Ordering::Less => format!(
+                    "系统服务 {} 低于界面 {}。通过系统 polkit 授权更新 /usr/bin/leinux 并重启服务",
+                    daemon_version,
+                    env!("CARGO_PKG_VERSION")
+                ),
+                Ordering::Equal => format!(
+                    "系统服务 {} 已与界面版本一致，可通过系统授权重装或重启服务",
+                    daemon_version
+                ),
+                Ordering::Greater => format!(
+                    "系统服务 {} 高于界面 {}；通常无需更新，也可通过系统授权重装当前版本",
+                    daemon_version,
+                    env!("CARGO_PKG_VERSION")
+                ),
+            }
+        };
 
         let login_btn = Button::new("login-browser")
             .label(if login_busy {
@@ -2184,6 +2298,20 @@ impl AppView {
                     .loading(restart_busy)
                     .disabled(restart_busy)
                     .on_click(cx.listener(|this, _, _, cx| this.restart_service(cx))),
+                cx,
+            ))
+            .child(action_row(
+                "更新系统 Leinux 服务",
+                system_update_subtitle,
+                Button::new("update-system-daemon")
+                    .label(if system_update_busy {
+                        "等待授权…"
+                    } else {
+                        "系统授权更新"
+                    })
+                    .loading(system_update_busy)
+                    .disabled(system_update_busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.request_system_update(cx))),
                 cx,
             ))
             .child(action_row(
