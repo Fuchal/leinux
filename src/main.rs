@@ -92,9 +92,8 @@ pub(crate) fn ensure_services() {
 fn print_help() {
     println!(
         "用法: lgd [选项]  或  lgd [-a 区服] <程序命令...>
-  (无参数)             有图形会话时检查个人安装并打开原生 GPUI 控制面板
-  --gui                检查个人 GUI 安装，必要时初始化/更新后打开控制面板
-  --gui-install        将当前二进制安装或更新到个人用户目录
+  (无参数)             有图形会话时检查系统安装并打开原生 GPUI 控制面板
+  --gui                检查系统安装，必要时授权更新后打开控制面板
   [-a 区服] <命令...>  按进程树专享加速运行程序，退出自动暂停时长 (Steam: lgd %command%)
   --login              弹出官方登录小窗口并完成设备绑定与凭证保存
   --start [AREA]       恢复时长并启动加速 (省略则沿用上次区服)
@@ -270,16 +269,6 @@ fn run() -> Result<(), String> {
         Some("-V" | "--version") => println!("leinux {}", env!("CARGO_PKG_VERSION")),
         Some("--daemon") => daemon::run_daemon(),
         Some("--gui") => gui::run_gui(),
-        Some("--gui-install") => {
-            let installed = gui_install::install_current_binary()?;
-            println!(
-                "已安装 Leinux {} 到 {}",
-                installed.version,
-                installed.paths.binary.display()
-            );
-            println!("桌面入口: {}", installed.paths.desktop_file.display());
-            println!("安装清单: {}", installed.paths.manifest.display());
-        }
         Some("--login") => cmd_login()?,
         Some("--start") => cmd_start(args.get(1).map_or("", String::as_str))?,
         Some("--switch-node") => {

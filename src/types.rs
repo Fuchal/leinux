@@ -145,8 +145,6 @@ pub struct DaemonSnapshot {
     pub tx_bytes: u64,
     pub udp_6066: String,
     pub version: String,
-    #[serde(default)]
-    pub leinux_version: String,
     pub is_accelerating: bool,
     #[serde(default)]
     pub accel_scope: String,

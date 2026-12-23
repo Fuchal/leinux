@@ -1,4 +1,4 @@
-use crate::gui_install::{self, InstallPaths, LaunchPlan};
+use crate::gui_install::{self, LaunchPlan};
 use crate::http_request;
 use crate::login::{has_login_browser, run_browser_login_popup};
 use crate::types::{AccountSnapshot, DaemonSnapshot, ProfileSummary, RunningApp, CONTINENT_ORDER};
@@ -14,9 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::cmp::Ordering;
 use std::env;
-use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
@@ -35,7 +33,6 @@ enum BusyOp {
     LoginPopup,
     RefreshNodes,
     RestartService,
-    SystemUpdate,
 }
 
 #[derive(Clone, Copy)]
@@ -61,7 +58,6 @@ struct WorkerTask {
     snapshot_after: bool,
     fetch_apps: bool,
     restart_services: bool,
-    system_update: bool,
 }
 
 impl WorkerTask {
@@ -80,7 +76,6 @@ impl WorkerTask {
             snapshot_after: true,
             fetch_apps: false,
             restart_services: false,
-            system_update: false,
         }
     }
 
@@ -99,7 +94,6 @@ impl WorkerTask {
             snapshot_after: false,
             fetch_apps: true,
             restart_services: false,
-            system_update: false,
         }
     }
 
@@ -118,26 +112,6 @@ impl WorkerTask {
             snapshot_after: false,
             fetch_apps: false,
             restart_services: true,
-            system_update: false,
-        }
-    }
-
-    fn update_system_daemon() -> Self {
-        Self {
-            method: "",
-            path: "",
-            body: Value::Null,
-            timeout_ms: 0,
-            check: CheckMode::None,
-            busy: None,
-            refresh_acct: false,
-            reset_rev: false,
-            ok_toast: None,
-            err_toast: "",
-            snapshot_after: false,
-            fetch_apps: false,
-            restart_services: false,
-            system_update: true,
         }
     }
 
@@ -180,7 +154,6 @@ enum WorkerEvent {
     Apps(Box<Value>),
     AppsError(String),
     ServiceRestarted { ok: bool, detail: String },
-    SystemUpdated { ok: bool, detail: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,25 +264,6 @@ fn run_worker_task(t: WorkerTask, evt_tx: &mpsc::Sender<WorkerEvent>, known_rev:
             let _ = evt_tx.send(WorkerEvent::Toast(msg));
         }
     };
-    if t.system_update {
-        let result = gui_install::update_system_daemon();
-        let (ok, detail) = match result {
-            Ok(()) => (true, String::new()),
-            Err(error) => (false, error),
-        };
-        let _ = evt_tx.send(WorkerEvent::SystemUpdated { ok, detail });
-        if ok {
-            for _ in 0..20 {
-                if let Some(snap) = fetch_snapshot(*known_rev, false) {
-                    *known_rev = snap.profiles_rev;
-                    let _ = evt_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
-                    break;
-                }
-                thread::sleep(Duration::from_millis(150));
-            }
-        }
-        return;
-    }
     if t.restart_services {
         let result = Command::new("systemctl")
             .args([
@@ -527,7 +481,6 @@ impl AppView {
         cmd_tx: mpsc::Sender<WorkerTask>,
         evt_tx: mpsc::Sender<WorkerEvent>,
         evt_rx: mpsc::Receiver<WorkerEvent>,
-        notice: Option<String>,
     ) -> Self {
         let region_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索地区、大洲或缩写（如 jp、hk）…")
@@ -645,25 +598,6 @@ impl AppView {
                                 }
                                 cx.notify();
                             }
-                            WorkerEvent::SystemUpdated { ok, detail } => {
-                                this.clear_busy(BusyOp::SystemUpdate);
-                                if ok {
-                                    window.push_notification(
-                                        Notification::success("系统 Leinux 服务已更新并重启"),
-                                        cx,
-                                    );
-                                    this.send(WorkerTask::get_apps());
-                                } else {
-                                    let detail = short_text(detail.trim(), 180);
-                                    let msg = if detail.is_empty() {
-                                        "更新系统 Leinux 服务失败".to_string()
-                                    } else {
-                                        format!("更新系统 Leinux 服务失败：{detail}")
-                                    };
-                                    window.push_notification(Notification::warning(msg), cx);
-                                }
-                                cx.notify();
-                            }
                         }
                     }
                     if had_events || (tick_notify && this.started_at.is_some()) {
@@ -712,9 +646,6 @@ impl AppView {
             speed_text: "—".into(),
         };
         view.send(WorkerTask::get_apps());
-        if let Some(notice) = notice {
-            let _ = view.evt_tx.send(WorkerEvent::Toast(notice));
-        }
         view
     }
 
@@ -750,7 +681,7 @@ impl AppView {
             if !payload.error.trim().is_empty() {
                 self.apps_loaded = true;
                 self.apps_error = Some(format!(
-                    "后台服务不支持应用列表（{}）。请点击“系统授权更新”更新 /usr/bin/leinux 并重启服务。",
+                    "后台服务不支持应用列表（{}）。请从新版 Leinux 启动以更新系统服务。",
                     short_text(payload.error.trim(), 120)
                 ));
                 cx.notify();
@@ -769,7 +700,7 @@ impl AppView {
     fn apply_apps_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.apps_loaded = true;
         self.apps_error = Some(format!(
-            "无法读取应用列表：{}。请确认 Leinux 服务正在运行，或点击“系统授权更新”更新 /usr/bin/leinux。",
+            "无法读取应用列表：{}。请确认 Leinux 服务正在运行，且系统 Leinux 已更新。",
             short_text(error.trim(), 120)
         ));
         cx.notify();
@@ -1175,14 +1106,6 @@ impl AppView {
         self.send(WorkerTask::restart_services());
     }
 
-    fn request_system_update(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy(BusyOp::SystemUpdate) {
-            return;
-        }
-        self.set_busy(BusyOp::SystemUpdate, "系统授权", cx);
-        self.send(WorkerTask::update_system_daemon());
-    }
-
     fn repair_device(&mut self) {
         self.send(
             WorkerTask::post("/api/device/repair", json!({}), 6000)
@@ -1270,8 +1193,7 @@ impl AppView {
         let can_op = self.connected
             && self.snap.service_active
             && !self.profiles.is_empty()
-            && !self.is_busy(BusyOp::RestartService)
-            && !self.is_busy(BusyOp::SystemUpdate);
+            && !self.is_busy(BusyOp::RestartService);
 
         let (title, sub, active, btn_label, btn_loading, btn_enabled, btn_danger) = if busy_start {
             (
@@ -2061,26 +1983,10 @@ impl AppView {
                                 .aria_value(error.clone())
                                 .border_color(cx.theme().danger)
                                 .child(
-                                    h_flex()
-                                        .w_full()
-                                        .justify_between()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().danger)
-                                                .child(error.clone()),
-                                        )
-                                        .child(
-                                            Button::new("update-system-from-apps")
-                                                .label("系统授权更新")
-                                                .primary()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.request_system_update(cx)
-                                                })),
-                                        ),
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child(error.clone()),
                                 ),
                         )
                     })
@@ -2139,31 +2045,6 @@ impl AppView {
         let login_busy = self.is_busy(BusyOp::LoginPopup);
         let refresh_busy = self.is_busy(BusyOp::RefreshNodes);
         let restart_busy = self.is_busy(BusyOp::RestartService);
-        let system_update_busy = self.is_busy(BusyOp::SystemUpdate);
-        let daemon_version = self.snap.leinux_version.trim();
-        let system_update_subtitle = if daemon_version.is_empty() {
-            format!(
-                "系统 /usr/bin/leinux 版本未知（可能过旧）。通过系统 polkit 授权更新到 {} 并重启服务",
-                env!("CARGO_PKG_VERSION")
-            )
-        } else {
-            match gui_install::version_cmp(daemon_version, env!("CARGO_PKG_VERSION")) {
-                Ordering::Less => format!(
-                    "系统服务 {} 低于界面 {}。通过系统 polkit 授权更新 /usr/bin/leinux 并重启服务",
-                    daemon_version,
-                    env!("CARGO_PKG_VERSION")
-                ),
-                Ordering::Equal => format!(
-                    "系统服务 {} 已与界面版本一致，可通过系统授权重装或重启服务",
-                    daemon_version
-                ),
-                Ordering::Greater => format!(
-                    "系统服务 {} 高于界面 {}；通常无需更新，也可通过系统授权重装当前版本",
-                    daemon_version,
-                    env!("CARGO_PKG_VERSION")
-                ),
-            }
-        };
 
         let login_btn = Button::new("login-browser")
             .label(if login_busy {
@@ -2301,20 +2182,6 @@ impl AppView {
                 cx,
             ))
             .child(action_row(
-                "更新系统 Leinux 服务",
-                system_update_subtitle,
-                Button::new("update-system-daemon")
-                    .label(if system_update_busy {
-                        "等待授权…"
-                    } else {
-                        "系统授权更新"
-                    })
-                    .loading(system_update_busy)
-                    .disabled(system_update_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.request_system_update(cx))),
-                cx,
-            ))
-            .child(action_row(
                 "修复设备绑定",
                 "重新向雷神同步本机设备",
                 Button::new("repair-device")
@@ -2419,116 +2286,221 @@ impl Render for AppView {
     }
 }
 
-struct InstallView {
-    paths: InstallPaths,
-    current_version: String,
+#[derive(Clone, Debug)]
+enum LaunchViewMode {
+    UseSystem {
+        system_version: String,
+        system_is_newer: bool,
+        current_version: String,
+    },
+    UpdateSystem {
+        system_version: Option<String>,
+        current_version: String,
+    },
+    SystemMissing {
+        current_version: String,
+    },
+}
+
+struct LaunchView {
+    mode: LaunchViewMode,
+    busy: bool,
     error: Option<String>,
-    installing: bool,
     focus_handle: FocusHandle,
 }
 
-impl InstallView {
-    fn new(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        paths: InstallPaths,
-        current_version: String,
-        error: Option<String>,
-    ) -> Self {
+impl LaunchView {
+    fn new(window: &mut Window, cx: &mut Context<Self>, mode: LaunchViewMode) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let busy = matches!(mode, LaunchViewMode::UpdateSystem { .. });
+        match &mode {
+            LaunchViewMode::UseSystem { .. } => {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1200))
+                        .await;
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        if let Err(error) = gui_install::exec_system_gui() {
+                            this.error = Some(error);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            LaunchViewMode::UpdateSystem { .. } => {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let result = cx
+                        .background_executor()
+                        .spawn(async { gui_install::update_system_daemon() })
+                        .await;
+                    let _ = this.update_in(cx, |this, _window, cx| match result {
+                        Ok(()) => {
+                            if let Err(error) = gui_install::exec_system_gui() {
+                                this.busy = false;
+                                this.error = Some(error);
+                                cx.notify();
+                            }
+                        }
+                        Err(error) => {
+                            this.busy = false;
+                            this.error = Some(error);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            LaunchViewMode::SystemMissing { .. } => {}
+        }
         Self {
-            paths,
-            current_version,
-            error,
-            installing: false,
+            mode,
+            busy,
+            error: None,
             focus_handle,
         }
     }
 
-    fn start_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.installing {
+    fn open_system_now(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = gui_install::exec_system_gui() {
+            self.error = Some(error);
+            cx.notify();
+        }
+    }
+
+    fn retry_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
-        self.installing = true;
+        self.busy = true;
+        self.error = None;
         cx.notify();
-
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async { gui_install::install_current_binary() })
+                .spawn(async { gui_install::update_system_daemon() })
                 .await;
             let _ = this.update_in(cx, |this, _window, cx| match result {
-                Ok(installed) => {
-                    if let Err(error) = gui_install::exec_installed(&installed.paths.binary) {
-                        this.installing = false;
+                Ok(()) => {
+                    if let Err(error) = gui_install::exec_system_gui() {
+                        this.busy = false;
                         this.error = Some(error);
                         cx.notify();
                     }
                 }
                 Err(error) => {
-                    this.installing = false;
-                    this.error = Some(format!("安装失败：{error}"));
+                    this.busy = false;
+                    this.error = Some(error);
                     cx.notify();
                 }
             });
         })
         .detach();
     }
-
-    fn render_path_row(
-        &self,
-        label: &'static str,
-        path: &Path,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let value = compact_home_path(path, &self.paths.home);
-        h_flex()
-            .w_full()
-            .justify_between()
-            .gap_3()
-            .py(px(5.))
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_xs()
-                    .text_ellipsis()
-                    .overflow_hidden()
-                    .child(value),
-            )
-    }
 }
 
-impl Render for InstallView {
+impl Render for LaunchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
-        let installing = self.installing;
-        let repairing = self.error.is_some();
-        let (title, subtitle) = if repairing {
-            (
-                "修复 Leinux 个人安装",
-                "现有安装不完整或无法启动。重新安装当前版本后会继续从个人目录启动。",
-            )
+
+        let (icon, title, description, action_label, show_update, show_open, show_error) =
+            match &self.mode {
+                LaunchViewMode::UseSystem {
+                    system_version,
+                    system_is_newer,
+                    current_version,
+                } => {
+                    let title = if *system_is_newer {
+                        "使用系统 Leinux"
+                    } else {
+                        "系统已安装 Leinux"
+                    };
+                    let description = if *system_is_newer {
+                        format!(
+                            "检测到系统 /usr/bin/leinux 版本为 {system_version}，高于当前程序的 {current_version}。将关闭当前窗口并打开系统版本。"
+                        )
+                    } else {
+                        format!(
+                            "当前系统已安装 Leinux {system_version}，与当前程序版本一致。将关闭当前窗口并打开系统版本。"
+                        )
+                    };
+                    (
+                        IconName::HardDrive,
+                        title.to_string(),
+                        description,
+                        "打开系统版本",
+                        false,
+                        true,
+                        true,
+                    )
+                }
+                LaunchViewMode::UpdateSystem {
+                    system_version,
+                    current_version,
+                } => {
+                    let description = match system_version {
+                        Some(system_version) => format!(
+                            "系统已安装 Leinux {system_version}，当前程序为 {current_version}。将调用系统授权把 /usr/bin/leinux 更新到 {current_version}，完成后面板会自动切换到系统版本。"
+                        ),
+                        None => "无法读取系统 Leinux 版本。将调用系统授权重新安装 /usr/bin/leinux，完成后面板会自动切换到系统版本。".to_string(),
+                    };
+                    (
+                        IconName::HardDrive,
+                        "更新系统 Leinux".to_string(),
+                        description,
+                        if self.busy {
+                            "等待系统授权…"
+                        } else {
+                            "重试系统授权更新"
+                        },
+                        true,
+                        false,
+                        true,
+                    )
+                }
+                LaunchViewMode::SystemMissing { current_version } => (
+                    IconName::CircleAlert,
+                    "未找到系统 Leinux".to_string(),
+                    format!(
+                        "未检测到 /usr/bin/leinux。请先运行项目中的 install.sh 完成系统安装，再重新打开 Leinux。当前程序版本为 {current_version}。"
+                    ),
+                    "退出",
+                    false,
+                    false,
+                    false,
+                ),
+            };
+
+        let busy = self.busy;
+        let error = if show_error {
+            self.error.as_deref()
         } else {
-            (
-                "初始化 Leinux",
-                "当前系统还没有个人 Leinux 安装。安装到 ~/.local/bin/leinux 后，可从应用菜单、终端命令 leinux 或任意工作目录打开。",
-            )
+            None
         };
-        let button_label = if installing {
-            "正在安装…"
-        } else if repairing {
-            "重新安装并启动"
+        let primary_action = if show_update {
+            Button::new("retry-system-update")
+                .label(action_label)
+                .primary()
+                .loading(busy)
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, window, cx| this.retry_update(window, cx)))
+                .into_any_element()
+        } else if show_open {
+            Button::new("launch-system-version")
+                .label(action_label)
+                .primary()
+                .on_click(cx.listener(|this, _, _, cx| this.open_system_now(cx)))
+                .into_any_element()
         } else {
-            "安装到用户目录并启动"
+            Button::new("close-launch-view")
+                .label(action_label)
+                .on_click(cx.listener(|_, _, _, cx| cx.quit()))
+                .into_any_element()
         };
 
         v_flex()
@@ -2559,23 +2531,27 @@ impl Render for InstallView {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Leinux 安装"),
+                            .child("Leinux"),
                     ),
             )
             .child(
-                div()
-                    .id("install-scroll")
+                h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.))
                     .child(
                         v_flex()
                             .w_full()
                             .max_w(px(520.))
-                            .mx_auto()
-                            .p(px(22.))
-                            .gap(px(16.))
+                            .p_5()
+                            .gap(px(14.))
+                            .rounded_lg()
+                            .bg(cx.theme().tokens.group_box.background)
+                            .border_1()
+                            .border_color(cx.theme().border)
                             .child(
                                 h_flex()
                                     .items_start()
@@ -2583,14 +2559,14 @@ impl Render for InstallView {
                                     .child(
                                         h_flex()
                                             .flex_none()
-                                            .size(px(42.))
+                                            .size(px(40.))
                                             .items_center()
                                             .justify_center()
                                             .rounded_lg()
                                             .bg(cx.theme().primary.opacity(0.14))
                                             .child(
-                                                Icon::new(IconName::HardDrive)
-                                                    .size(px(22.))
+                                                Icon::new(icon)
+                                                    .size(px(21.))
                                                     .text_color(cx.theme().primary),
                                             ),
                                     )
@@ -2609,65 +2585,21 @@ impl Render for InstallView {
                                                 div()
                                                     .text_sm()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(subtitle),
+                                                    .child(description),
                                             ),
                                     ),
                             )
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .p_4()
-                                    .gap(px(2.))
-                                    .rounded_lg()
-                                    .bg(cx.theme().tokens.group_box.background)
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .child(
-                                        div()
-                                            .pb(px(4.))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("安装位置"),
-                                    )
-                                    .child(self.render_path_row("程序", &self.paths.binary, cx))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .justify_between()
-                                            .gap_3()
-                                            .py(px(5.))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child("终端命令"),
-                                            )
-                                            .child(div().text_xs().child("leinux")),
-                                    )
-                                    .child(
-                                        self.render_path_row("桌面入口", &self.paths.desktop_file, cx),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .justify_between()
-                                            .gap_3()
-                                            .py(px(5.))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child("版本"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .child(format!("v{}", self.current_version)),
-                                            ),
-                                    ),
-                            )
-                            .when_some(self.error.as_deref(), |el, error| {
+                            .when(show_update && busy, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            "请在系统授权窗口中完成验证；取消授权后可在此重试。",
+                                        ),
+                                )
+                            })
+                            .when_some(error, |el, error| {
                                 el.child(
                                     h_flex()
                                         .w_full()
@@ -2690,7 +2622,7 @@ impl Render for InstallView {
                                                 .min_w_0()
                                                 .text_xs()
                                                 .text_color(cx.theme().danger)
-                                                .child(short_text(error, 360)),
+                                                .child(short_text(error, 320)),
                                         ),
                                 )
                             })
@@ -2698,39 +2630,19 @@ impl Render for InstallView {
                                 h_flex()
                                     .w_full()
                                     .justify_end()
-                                    .child(
-                                        Button::new("install-gui")
-                                            .label(button_label)
-                                            .primary()
-                                            .loading(installing)
-                                            .disabled(installing)
-                                            .accessibility_label(button_label)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.start_install(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("个人安装不需要 root 权限，也不会修改 /usr/bin 或后台服务。新开的终端会直接通过 leinux 命令运行；再次运行旧目录中的程序时，会自动比较版本并打开已安装版本，不会覆盖较新的安装。"),
+                                    .gap_2()
+                                    .when(show_open || (show_update && !busy), |el| {
+                                        el.child(
+                                            Button::new("close-launch-view")
+                                                .label("退出")
+                                                .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                                        )
+                                    })
+                                    .child(primary_action),
                             ),
                     ),
             )
     }
-}
-
-fn compact_home_path(path: &Path, home: &Path) -> String {
-    path.strip_prefix(home)
-        .map(|relative| {
-            if relative.as_os_str().is_empty() {
-                "~".to_string()
-            } else {
-                format!("~/{}", relative.display())
-            }
-        })
-        .unwrap_or_else(|_| path.display().to_string())
 }
 
 fn configure_gpui(cx: &mut App, with_settings_shortcut: bool) {
@@ -2770,57 +2682,37 @@ pub fn run_gui() {
         return;
     }
     let current_version = env!("CARGO_PKG_VERSION");
-    let paths = match InstallPaths::discover() {
-        Ok(paths) => paths,
-        Err(error) => {
-            eprintln!("错误: {error}");
-            return;
-        }
-    };
     let current_exe = match env::current_exe() {
         Ok(path) => path,
         Err(error) => {
-            open_install_gui(
-                paths,
-                current_version.to_string(),
-                Some(format!("无法确定当前程序位置：{error}")),
-            );
+            eprintln!("错误: 无法确定当前程序位置：{error}");
             return;
         }
     };
 
-    match gui_install::plan_launch(&current_exe, current_version, &paths) {
-        LaunchPlan::RunMain => open_main_gui(None),
-        LaunchPlan::NeedsInstall { error } => {
-            open_install_gui(paths, current_version.to_string(), error);
-        }
-        LaunchPlan::UseInstalled { .. } => {
-            if let Err(error) = gui_install::exec_installed(&paths.binary) {
-                open_install_gui(paths, current_version.to_string(), Some(error));
-            }
-        }
-        LaunchPlan::UpdateAndUseInstalled { installed_version } => {
-            match gui_install::install_current_binary() {
-                Ok(installed) => {
-                    if let Err(error) =
-                        gui_install::exec_installed(&installed.paths.binary)
-                    {
-                        open_install_gui(
-                            installed.paths,
-                            current_version.to_string(),
-                            Some(error),
-                        );
-                    }
-                }
-                Err(error) => open_main_gui(Some(format!(
-                    "自动更新已安装版本（{installed_version} → {current_version}）失败：{error}。本次改用当前版本运行。"
-                ))),
-            }
+    match gui_install::plan_launch(&current_exe, current_version) {
+        LaunchPlan::RunSystem => open_main_gui(),
+        LaunchPlan::SystemMissing => open_launch_gui(LaunchViewMode::SystemMissing {
+            current_version: current_version.to_string(),
+        }),
+        LaunchPlan::UseSystem {
+            system_version,
+            system_is_newer,
+        } => open_launch_gui(LaunchViewMode::UseSystem {
+            system_version,
+            system_is_newer,
+            current_version: current_version.to_string(),
+        }),
+        LaunchPlan::UpdateSystem { system_version } => {
+            open_launch_gui(LaunchViewMode::UpdateSystem {
+                system_version,
+                current_version: current_version.to_string(),
+            })
         }
     }
 }
 
-fn open_main_gui(notice: Option<String>) {
+fn open_main_gui() {
     crate::ensure_services();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (evt_tx, evt_rx) = mpsc::channel();
@@ -2848,31 +2740,31 @@ fn open_main_gui(notice: Option<String>) {
                 Theme::sync_system_appearance(Some(window), cx);
                 let cmd_tx = cmd_tx.clone();
                 let evt_tx = evt_tx.clone();
-                cx.new(|cx| AppView::new(window, cx, cmd_tx, evt_tx, evt_rx, notice))
+                cx.new(|cx| AppView::new(window, cx, cmd_tx, evt_tx, evt_rx))
             })
             .detach_and_log_err(cx);
         });
 }
 
-fn open_install_gui(paths: InstallPaths, current_version: String, error: Option<String>) {
+fn open_launch_gui(mode: LaunchViewMode) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             configure_gpui(cx, false);
-            let bounds = Bounds::centered(None, size(px(500.), px(620.)), cx);
+            let bounds = Bounds::centered(None, size(px(520.), px(420.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Leinux 安装".into()),
+                    title: Some("Leinux".into()),
                     ..Default::default()
                 }),
                 app_id: Some(APP_ID.into()),
-                window_min_size: Some(size(px(420.), px(520.))),
+                window_min_size: Some(size(px(420.), px(320.))),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
-                cx.new(move |cx| InstallView::new(window, cx, paths, current_version, error))
+                cx.new(move |cx| LaunchView::new(window, cx, mode))
             })
             .detach_and_log_err(cx);
         });
