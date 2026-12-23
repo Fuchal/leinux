@@ -1,4 +1,5 @@
 #![allow(unused_features)]
+#![allow(stable_features)]
 
 mod daemon;
 mod gui;
