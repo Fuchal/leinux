@@ -1306,10 +1306,27 @@ impl AppView {
                         )
                     })
                     .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .when(self.page == Page::Main, |el| {
+                                el.child(
+                                    div()
+                                        .id("header-version")
+                                        .test_support()
+                                        .role(Role::Label)
+                                        .aria_value(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                )
+                            }),
                     )
                     .when(
                         self.page == Page::Main && self.connected && !self.snap.service_active,
@@ -3068,10 +3085,6 @@ fn open_main_gui() {
             let bounds = Bounds::centered(None, size(px(460.), px(720.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Leinux".into()),
-                    ..Default::default()
-                }),
                 app_id: Some(APP_ID.into()),
                 window_min_size: Some(size(px(400.), px(560.))),
                 ..Default::default()
@@ -3101,10 +3114,6 @@ fn open_launch_gui(mode: LaunchViewMode) {
             let bounds = Bounds::centered(None, window_size, cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Leinux".into()),
-                    ..Default::default()
-                }),
                 app_id: Some(APP_ID.into()),
                 window_min_size: Some(min_size),
                 ..Default::default()
