@@ -276,7 +276,6 @@ fn run() -> Result<(), String> {
                 installed.version,
                 installed.paths.binary.display()
             );
-            println!("终端入口: {}", installed.paths.bin_link.display());
             println!("桌面入口: {}", installed.paths.desktop_file.display());
             println!("安装清单: {}", installed.paths.manifest.display());
         }

@@ -21,7 +21,7 @@ Beyond one-click global acceleration, Leinux integrates directly with Steam Laun
 - 🪶 **Native GPU-rendered experience** — rendered natively with GPUI (`gpui-kit` + `gpui-component`). No Electron. No WebView shell.
 - 🎯 **Global or per-app acceleration** — choose "accelerate selected apps only" in the GPUI console and maintain a list of process names, executable names, or command-line keywords. Matching process trees enter the `leinux-games` cgroup and use the tunnel while other apps stay direct; global mode remains available.
 - 🔄 **In-app service restart** — the app whitelist and acceleration scope persist alongside account and region settings; use the in-app "Restart Leinux Service" action to reset the daemon and core services without rebooting the computer.
-- 💾 **Per-user GUI install with automatic reuse** — opening the GPUI window checks `~/.local/opt/leinux-gui/`. First use shows an initialization installer; existing installs are reused, automatically updated when the running binary is newer, and never downgraded. Installation creates `~/.local/bin/leinux-gui`, a user desktop entry, and user icons without root privileges, and works from any working directory.
+- 💾 **Single-binary per-user install with automatic reuse** — the same `leinux` binary provides GUI, CLI, and daemon functionality; no extra `leinux-gui` directory or command is created. Opening the UI checks `~/.local/bin/leinux` and `~/.local/share/leinux/version.json`: first use shows an initialization installer; existing installs are reused, automatically updated when the running binary is newer, and never downgraded. Installation creates a user desktop entry and user icons without root privileges, and works from any working directory, the app menu, or the terminal `leinux` command.
 - 🔐 **Polkit system-authorized service update** — when `/usr/bin/leinux` lags behind the GUI version, Preferences or the app-list error banner can invoke `pkexec` to show the desktop's standard Polkit authorization dialog, update the system daemon, and restart its services. Leinux never collects, stores, or logs administrator credentials.
 - 🎮 **Steam & CLI process isolation** — add `lgd %command%` to Steam Launch Options (or run any command via `lgd [-a area] <cmd...>`) to route only the target process tree (including Proton/Wine child processes) via kernel `cgroup v2`, with zero memory injection or anti-cheat risk.
 - ⏱️ **Automatic time management** — resumes official Leigod account hours on launch and automatically tears down the tunnel and pauses hours on game exit, manual stop, or system shutdown (`SIGTERM`).
@@ -48,7 +48,7 @@ lgd -a jp %command%
 | --- | --- |
 | `lgd` | Start background services if needed and open the native GPUI control window. |
 | `leinux --gui` | Check the per-user GUI install, initialize/update it when needed, and open the control window. |
-| `leinux --gui-install` | Install or update the current binary into `~/.local/opt/leinux-gui/`. |
+| `leinux --gui-install` | Install or update the current binary to `~/.local/bin/leinux`. |
 | `lgd [-a AREA] <CMD...>` | Run a command inside an isolated `cgroup v2` tunnel and pause account hours on exit. |
 | `lgd --login` | Open the official browser popup to sign in, bind hardware, and sync credentials. |
 | `lgd --list` | List all cloud-synced regions and node counts grouped by continent. |
@@ -79,14 +79,14 @@ sudo ./install.sh
 
 ### GPUI per-user GUI install
 
-Run the built or downloaded `leinux` binary in a Wayland session (or `leinux --gui`). The first launch opens the initialization installer and installs the GUI to `~/.local/opt/leinux-gui/`. For a non-interactive install:
+Run the built or downloaded `leinux` binary in a Wayland session (or `leinux --gui`). The first launch opens the initialization installer and installs the personal binary to `~/.local/bin/leinux`. For a non-interactive install:
 
 ```bash
 ./leinux --gui-install
 ```
 
-The installed command is `~/.local/bin/leinux-gui`, and the desktop entry is
-`~/.local/share/applications/io.github.asabalazy.leinux.desktop`. Launching Leinux from an older extraction or any other directory reuses the installed version, automatically updating it only when the running binary is newer. Background acceleration services remain provided by the system installation.
+After installation, run `leinux` from a new terminal; the desktop entry is
+`~/.local/share/applications/io.github.asabalazy.leinux.desktop`, and the manifest is `~/.local/share/leinux/version.json`. Launching Leinux from an older extraction or any other directory reuses the installed version, automatically updating it only when the running binary is newer. Background acceleration services remain provided by `/usr/bin/leinux`.
 
 ## 📄 License
 

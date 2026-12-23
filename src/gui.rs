@@ -2520,7 +2520,7 @@ impl Render for InstallView {
         } else {
             (
                 "初始化 Leinux",
-                "当前系统还没有个人 GUI 安装。安装到用户目录后，可从应用菜单、终端命令或任意工作目录打开。",
+                "当前系统还没有个人 Leinux 安装。安装到 ~/.local/bin/leinux 后，可从应用菜单、终端命令 leinux 或任意工作目录打开。",
             )
         };
         let button_label = if installing {
@@ -2631,7 +2631,20 @@ impl Render for InstallView {
                                             .child("安装位置"),
                                     )
                                     .child(self.render_path_row("程序", &self.paths.binary, cx))
-                                    .child(self.render_path_row("命令", &self.paths.bin_link, cx))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .gap_3()
+                                            .py(px(5.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("终端命令"),
+                                            )
+                                            .child(div().text_xs().child("leinux")),
+                                    )
                                     .child(
                                         self.render_path_row("桌面入口", &self.paths.desktop_file, cx),
                                     )
@@ -2701,7 +2714,7 @@ impl Render for InstallView {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("安装 GUI 不需要 root 权限，也不会修改 /usr/bin 或后台服务。之后再次运行旧目录中的程序时，会自动比较版本并打开已安装版本，不会覆盖较新的安装。"),
+                                    .child("个人安装不需要 root 权限，也不会修改 /usr/bin 或后台服务。新开的终端会直接通过 leinux 命令运行；再次运行旧目录中的程序时，会自动比较版本并打开已安装版本，不会覆盖较新的安装。"),
                             ),
                     ),
             )

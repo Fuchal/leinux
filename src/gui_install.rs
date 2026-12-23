@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -38,7 +38,6 @@ pub struct InstallPaths {
     pub home: PathBuf,
     pub data_home: PathBuf,
     pub binary: PathBuf,
-    pub bin_link: PathBuf,
     pub desktop_file: PathBuf,
     pub icon: PathBuf,
     pub symbolic_icon: PathBuf,
@@ -65,11 +64,9 @@ impl InstallPaths {
     pub fn from_home(home: impl Into<PathBuf>, data_home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         let data_home = data_home.into();
-        let opt_dir = home.join(".local/opt/leinux-gui");
         Self {
-            binary: opt_dir.join("leinux"),
-            manifest: opt_dir.join("version.json"),
-            bin_link: home.join(".local/bin/leinux-gui"),
+            binary: home.join(".local/bin/leinux"),
+            manifest: data_home.join("leinux/version.json"),
             desktop_file: data_home.join("applications").join(DESKTOP_FILE_NAME),
             icon: data_home
                 .join("icons/hicolor/scalable/apps")
@@ -213,11 +210,9 @@ fn install_binary_to(
         make_executable(&paths.binary)?;
     }
 
-    let link_target = fs::canonicalize(&paths.binary)
+    let binary_path = fs::canonicalize(&paths.binary)
         .map_err(|e| format!("无法解析已安装程序路径 {}：{e}", paths.binary.display()))?;
-    replace_symlink(&link_target, &paths.bin_link)?;
-
-    let desktop = desktop_entry(&link_target)?;
+    let desktop = desktop_entry(&binary_path)?;
     write_file_atomic(&paths.desktop_file, desktop.as_bytes(), 0o644)?;
     write_file_atomic(&paths.icon, ICON_BYTES, 0o644)?;
     write_file_atomic(&paths.symbolic_icon, SYMBOLIC_ICON_BYTES, 0o644)?;
@@ -415,22 +410,6 @@ fn write_file_atomic(destination: &Path, bytes: &[u8], mode: u32) -> Result<(), 
     result
 }
 
-fn replace_symlink(target: &Path, link: &Path) -> Result<(), String> {
-    let parent = link
-        .parent()
-        .ok_or_else(|| format!("无效的软链接路径：{}", link.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("创建目录 {} 失败：{error}", parent.display()))?;
-    let temp = temp_path_for(link);
-    symlink(target, &temp)
-        .map_err(|error| format!("创建临时软链接 {} 失败：{error}", temp.display()))?;
-    if let Err(error) = fs::rename(&temp, link) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("创建命令入口 {} 失败：{error}", link.display()));
-    }
-    Ok(())
-}
-
 fn temp_path_for(path: &Path) -> PathBuf {
     let counter = TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
     let nonce = SystemTime::now()
@@ -502,7 +481,7 @@ mod tests {
         fn new(label: &str) -> Self {
             let counter = TEST_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
             let path = env::temp_dir().join(format!(
-                "leinux-gui-install-{label}-{}-{counter}",
+                "leinux-personal-install-{label}-{}-{counter}",
                 process::id()
             ));
             let _ = fs::remove_dir_all(&path);
@@ -539,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn installs_binary_links_desktop_icons_and_manifest() {
+    fn installs_binary_desktop_icons_and_manifest() {
         let temp = TempDir::new("install");
         let home = temp.path().join("home with space");
         let data = temp.path().join("data with space");
@@ -553,10 +532,8 @@ mod tests {
             fs::metadata(&paths.binary).unwrap().permissions().mode() & 0o777,
             0o755
         );
-        assert_eq!(
-            fs::read_link(&paths.bin_link).unwrap(),
-            fs::canonicalize(&paths.binary).unwrap()
-        );
+        assert_eq!(paths.binary, home.join(".local/bin/leinux"));
+        assert_eq!(paths.manifest, data.join("leinux/version.json"));
         assert_eq!(fs::read(&paths.icon).unwrap(), ICON_BYTES);
         assert_eq!(fs::read(&paths.symbolic_icon).unwrap(), SYMBOLIC_ICON_BYTES);
 
@@ -657,7 +634,7 @@ mod tests {
 
     #[test]
     fn system_update_uses_pkexec_with_positional_source() {
-        let source = Path::new("/home/chen/.local/opt/leinux-gui/leinux");
+        let source = Path::new("/home/chen/.local/bin/leinux");
         let args = system_update_args(source);
         assert_eq!(args[0], "/bin/sh");
         assert_eq!(args[1], "-c");
