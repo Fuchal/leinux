@@ -2313,7 +2313,6 @@ impl LaunchView {
     fn new(window: &mut Window, cx: &mut Context<Self>, mode: LaunchViewMode) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let busy = matches!(mode, LaunchViewMode::UpdateSystem { .. });
         match &mode {
             LaunchViewMode::UseSystem { .. } => {
                 cx.spawn_in(window, async move |this, cx| {
@@ -2329,37 +2328,11 @@ impl LaunchView {
                 })
                 .detach();
             }
-            LaunchViewMode::UpdateSystem { .. } => {
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    let result = cx
-                        .background_executor()
-                        .spawn(async { gui_install::update_system_daemon() })
-                        .await;
-                    let _ = this.update_in(cx, |this, _window, cx| match result {
-                        Ok(()) => {
-                            if let Err(error) = gui_install::exec_system_gui() {
-                                this.busy = false;
-                                this.error = Some(error);
-                                cx.notify();
-                            }
-                        }
-                        Err(error) => {
-                            this.busy = false;
-                            this.error = Some(error);
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }
-            LaunchViewMode::SystemMissing { .. } => {}
+            LaunchViewMode::UpdateSystem { .. } | LaunchViewMode::SystemMissing { .. } => {}
         }
         Self {
             mode,
-            busy,
+            busy: false,
             error: None,
             focus_handle,
         }
@@ -2372,7 +2345,7 @@ impl LaunchView {
         }
     }
 
-    fn retry_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -2408,8 +2381,7 @@ impl Render for LaunchView {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
 
-        let (icon, title, description, action_label, show_update, show_open, show_error) =
-            match &self.mode {
+        let (icon, title, description, show_update, show_open, show_error) = match &self.mode {
                 LaunchViewMode::UseSystem {
                     system_version,
                     system_is_newer,
@@ -2433,7 +2405,6 @@ impl Render for LaunchView {
                         IconName::HardDrive,
                         title.to_string(),
                         description,
-                        "打开系统版本",
                         false,
                         true,
                         true,
@@ -2445,19 +2416,14 @@ impl Render for LaunchView {
                 } => {
                     let description = match system_version {
                         Some(system_version) => format!(
-                            "系统已安装 Leinux {system_version}，当前程序为 {current_version}。将调用系统授权把 /usr/bin/leinux 更新到 {current_version}，完成后面板会自动切换到系统版本。"
+                            "系统已安装 Leinux {system_version}，当前程序为 {current_version}。点击下方按钮后，将调用系统授权把 /usr/bin/leinux 更新到 {current_version}，完成后面板会自动切换到系统版本。"
                         ),
-                        None => "无法读取系统 Leinux 版本。将调用系统授权重新安装 /usr/bin/leinux，完成后面板会自动切换到系统版本。".to_string(),
+                        None => "无法读取系统 Leinux 版本。点击下方按钮后，将调用系统授权重新安装 /usr/bin/leinux，完成后面板会自动切换到系统版本。".to_string(),
                     };
                     (
                         IconName::HardDrive,
                         "更新系统 Leinux".to_string(),
                         description,
-                        if self.busy {
-                            "等待系统授权…"
-                        } else {
-                            "重试系统授权更新"
-                        },
                         true,
                         false,
                         true,
@@ -2469,7 +2435,6 @@ impl Render for LaunchView {
                     format!(
                         "未检测到 /usr/bin/leinux。请先运行项目中的 install.sh 完成系统安装，再重新打开 Leinux。当前程序版本为 {current_version}。"
                     ),
-                    "退出",
                     false,
                     false,
                     false,
@@ -2482,13 +2447,26 @@ impl Render for LaunchView {
         } else {
             None
         };
+        let action_label = if show_update {
+            if busy {
+                "等待系统授权…"
+            } else if self.error.is_some() {
+                "重试系统授权更新"
+            } else {
+                "系统授权更新并启动"
+            }
+        } else if show_open {
+            "打开系统版本"
+        } else {
+            "退出"
+        };
         let primary_action = if show_update {
-            Button::new("retry-system-update")
+            Button::new("start-system-update")
                 .label(action_label)
                 .primary()
                 .loading(busy)
                 .disabled(busy)
-                .on_click(cx.listener(|this, _, window, cx| this.retry_update(window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.start_update(window, cx)))
                 .into_any_element()
         } else if show_open {
             Button::new("launch-system-version")

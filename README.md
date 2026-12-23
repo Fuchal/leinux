@@ -21,7 +21,7 @@ Beyond one-click global acceleration, Leinux integrates directly with Steam Laun
 - 🪶 **Native GPU-rendered experience** — rendered natively with GPUI (`gpui-kit` + `gpui-component`). No Electron. No WebView shell.
 - 🎯 **Global or per-app acceleration** — choose "accelerate selected apps only" in the GPUI console and maintain a list of process names, executable names, or command-line keywords. Matching process trees enter the `leinux-games` cgroup and use the tunnel while other apps stay direct; global mode remains available.
 - 🔄 **In-app service restart** — the app whitelist and acceleration scope persist alongside account and region settings; use the in-app "Restart Leinux Service" action to reset the daemon and core services without rebooting the computer.
-- 💾 **System-canonical install with launch version check** — `/usr/bin/leinux` is the only installed binary, serving GUI, CLI, and daemon. Launching from another directory or a newer build compares against the system version: if the current binary is newer, it invokes `pkexec` to update the system binary and restart services, then switches to the system version; if versions match or the system is newer, it shows a “system already installed” prompt, closes the current window, and launches `/usr/bin/leinux`.
+- 💾 **System-canonical install with launch version check** — `/usr/bin/leinux` is the only installed binary, serving GUI, CLI, and daemon. Launching from another directory or a newer build compares against the system version: if the current binary is newer, it shows an update prompt and invokes `pkexec` only after the user clicks “Update system and start”; if versions match or the system is newer, it shows a “system already installed” prompt, closes the current window, and launches `/usr/bin/leinux`.
 - 🔐 **Standard Polkit authorization, no in-app credentials** — system updates use the desktop's standard Polkit authorization dialog. Leinux never collects, stores, or logs administrator credentials, and there is no manual update entry in Preferences.
 - 🎮 **Steam & CLI process isolation** — add `lgd %command%` to Steam Launch Options (or run any command via `lgd [-a area] <cmd...>`) to route only the target process tree (including Proton/Wine child processes) via kernel `cgroup v2`, with zero memory injection or anti-cheat risk.
 - ⏱️ **Automatic time management** — resumes official Leigod account hours on launch and automatically tears down the tunnel and pauses hours on game exit, manual stop, or system shutdown (`SIGTERM`).
@@ -80,7 +80,7 @@ sudo ./install.sh
 
 The system installation path is fixed at `/usr/bin/leinux`. When running a repo build, downloaded binary, or any other copy in a Wayland session, the UI first checks the system version:
 
-- Current binary is newer: `pkexec` opens the standard Polkit authorization dialog, updates `/usr/bin/leinux`, restarts `leinux.service` and `leinux-core.service`, then switches to the system version.
+- Current binary is newer: show an update prompt; after the user clicks the update button, `pkexec` opens the standard Polkit authorization dialog, updates `/usr/bin/leinux`, restarts `leinux.service` and `leinux-core.service`, then switches to the system version.
 - Versions are equal: show “system already installed”, close the current window, and launch `/usr/bin/leinux`.
 - System version is newer: show that the system version will be used, close the current window, and launch `/usr/bin/leinux`.
 - System is not installed: instruct the user to run `install.sh` first.
