@@ -1,3 +1,4 @@
+use crate::gui_install::{self, InstallPaths, LaunchPlan};
 use crate::http_request;
 use crate::login::{has_login_browser, run_browser_login_popup};
 use crate::types::{AccountSnapshot, DaemonSnapshot, ProfileSummary, RunningApp, CONTINENT_ORDER};
@@ -14,6 +15,7 @@ use gpui_kit::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::env;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
@@ -151,6 +153,7 @@ enum WorkerEvent {
     Toast(String),
     ClearBusy(BusyOp),
     Apps(Box<Value>),
+    AppsError(String),
     ServiceRestarted { ok: bool, detail: String },
 }
 
@@ -192,6 +195,8 @@ struct AppsPayload {
     apps: Vec<String>,
     #[serde(default)]
     running: Vec<RunningApp>,
+    #[serde(default)]
+    error: String,
 }
 
 struct AppView {
@@ -216,6 +221,7 @@ struct AppView {
     selected_apps: Vec<String>,
     running_apps: Vec<RunningApp>,
     apps_loaded: bool,
+    apps_error: Option<String>,
     focus_handle: FocusHandle,
 
     page: Page,
@@ -300,8 +306,13 @@ fn run_worker_task(t: WorkerTask, evt_tx: &mpsc::Sender<WorkerEvent>, known_rev:
         t.timeout_ms,
     );
     if t.fetch_apps {
-        if let Ok(v) = resp {
-            let _ = evt_tx.send(WorkerEvent::Apps(Box::new(v)));
+        match resp {
+            Ok(v) => {
+                let _ = evt_tx.send(WorkerEvent::Apps(Box::new(v)));
+            }
+            Err(error) => {
+                let _ = evt_tx.send(WorkerEvent::AppsError(error));
+            }
         }
         return;
     }
@@ -471,6 +482,7 @@ impl AppView {
         cmd_tx: mpsc::Sender<WorkerTask>,
         evt_tx: mpsc::Sender<WorkerEvent>,
         evt_rx: mpsc::Receiver<WorkerEvent>,
+        notice: Option<String>,
     ) -> Self {
         let region_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索地区、大洲或缩写（如 jp、hk）…")
@@ -568,6 +580,7 @@ impl AppView {
                             }
                             WorkerEvent::ClearBusy(op) => this.clear_busy(op),
                             WorkerEvent::Apps(v) => this.apply_apps(*v, cx),
+                            WorkerEvent::AppsError(error) => this.apply_apps_error(error, cx),
                             WorkerEvent::ServiceRestarted { ok, detail } => {
                                 this.clear_busy(BusyOp::RestartService);
                                 if ok {
@@ -626,6 +639,7 @@ impl AppView {
             selected_apps: Vec::new(),
             running_apps: Vec::new(),
             apps_loaded: false,
+            apps_error: None,
             focus_handle,
             page: Page::Main,
             busy: None,
@@ -634,6 +648,9 @@ impl AppView {
             speed_text: "—".into(),
         };
         view.send(WorkerTask::get_apps());
+        if let Some(notice) = notice {
+            let _ = view.evt_tx.send(WorkerEvent::Toast(notice));
+        }
         view
     }
 
@@ -666,13 +683,32 @@ impl AppView {
 
     fn apply_apps(&mut self, value: Value, cx: &mut Context<Self>) {
         if let Ok(payload) = serde_json::from_value::<AppsPayload>(value) {
+            if !payload.error.trim().is_empty() {
+                self.apps_loaded = true;
+                self.apps_error = Some(format!(
+                    "后台服务不支持应用列表（{}）。请更新 /usr/bin/leinux 并在首选项里重启服务。",
+                    short_text(payload.error.trim(), 120)
+                ));
+                cx.notify();
+                return;
+            }
             self.accel_scope = AccelScope::from_str(&payload.scope);
             self.selected_apps = payload.apps;
             self.running_apps = payload.running;
             self.apps_loaded = true;
+            self.apps_error = None;
             self.refresh_running_selection();
             cx.notify();
         }
+    }
+
+    fn apply_apps_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.apps_loaded = true;
+        self.apps_error = Some(format!(
+            "无法读取应用列表：{}。请确认 Leinux 服务正在运行，且 /usr/bin/leinux 已更新。",
+            short_text(error.trim(), 120)
+        ));
+        cx.notify();
     }
 
     fn refresh_running_selection(&mut self) {
@@ -1845,6 +1881,14 @@ impl AppView {
                     .text_color(cx.theme().muted_foreground)
                     .child("正在读取运行中的应用…"),
             );
+        } else if self.apps_error.is_some() {
+            running_card = running_card.child(
+                div()
+                    .py(px(16.))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("应用列表暂不可用"),
+            );
         } else if filtered.is_empty() {
             running_card = running_card.child(
                 div()
@@ -1935,6 +1979,22 @@ impl AppView {
                             .text_color(cx.theme().muted_foreground)
                             .child("列表中的进程及其子进程走加速，其它应用直连。支持进程名、可执行文件或命令行关键词；Steam/Proton 游戏建议添加 WowClassic.exe、capy-launcher.exe 或关键词 capybara。"),
                     )
+                    .when_some(self.apps_error.as_ref(), |el, error| {
+                        el.child(
+                            section_card(cx)
+                                .id("apps-error")
+                                .test_support()
+                                .role(Role::Label)
+                                .aria_value(error.clone())
+                                .border_color(cx.theme().danger)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child(error.clone()),
+                                ),
+                        )
+                    })
                     .child(
                         section_card(cx)
                             .child(card_title("手动添加", cx))
@@ -2231,6 +2291,336 @@ impl Render for AppView {
     }
 }
 
+struct InstallView {
+    paths: InstallPaths,
+    current_version: String,
+    error: Option<String>,
+    installing: bool,
+    focus_handle: FocusHandle,
+}
+
+impl InstallView {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        paths: InstallPaths,
+        current_version: String,
+        error: Option<String>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        Self {
+            paths,
+            current_version,
+            error,
+            installing: false,
+            focus_handle,
+        }
+    }
+
+    fn start_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.installing {
+            return;
+        }
+        self.installing = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { gui_install::install_current_binary() })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| match result {
+                Ok(installed) => {
+                    if let Err(error) = gui_install::exec_installed(&installed.paths.binary) {
+                        this.installing = false;
+                        this.error = Some(error);
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    this.installing = false;
+                    this.error = Some(format!("安装失败：{error}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_path_row(
+        &self,
+        label: &'static str,
+        path: &Path,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let value = compact_home_path(path, &self.paths.home);
+        h_flex()
+            .w_full()
+            .justify_between()
+            .gap_3()
+            .py(px(5.))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_xs()
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .child(value),
+            )
+    }
+}
+
+impl Render for InstallView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = cx.theme().background;
+        let fg = cx.theme().foreground;
+        let installing = self.installing;
+        let repairing = self.error.is_some();
+        let (title, subtitle) = if repairing {
+            (
+                "修复 Leinux 个人安装",
+                "现有安装不完整或无法启动。重新安装当前版本后会继续从个人目录启动。",
+            )
+        } else {
+            (
+                "初始化 Leinux",
+                "当前系统还没有个人 GUI 安装。安装到用户目录后，可从应用菜单、终端命令或任意工作目录打开。",
+            )
+        };
+        let button_label = if installing {
+            "正在安装…"
+        } else if repairing {
+            "重新安装并启动"
+        } else {
+            "安装到用户目录并启动"
+        };
+
+        v_flex()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .track_focus(&self.focus_handle)
+            .on_action(|_: &CloseWindow, window, _| {
+                window.remove_window();
+            })
+            .on_action(|_: &Quit, _, cx| {
+                cx.quit();
+            })
+            .child(
+                h_flex()
+                    .h(px(54.))
+                    .flex_none()
+                    .px(px(16.))
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Icon::new(IconName::HardDrive)
+                            .size(px(18.))
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Leinux 安装"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("install-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(520.))
+                            .mx_auto()
+                            .p(px(22.))
+                            .gap(px(16.))
+                            .child(
+                                h_flex()
+                                    .items_start()
+                                    .gap(px(12.))
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .size(px(42.))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_lg()
+                                            .bg(cx.theme().primary.opacity(0.14))
+                                            .child(
+                                                Icon::new(IconName::HardDrive)
+                                                    .size(px(22.))
+                                                    .text_color(cx.theme().primary),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_xl()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(subtitle),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .p_4()
+                                    .gap(px(2.))
+                                    .rounded_lg()
+                                    .bg(cx.theme().tokens.group_box.background)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .pb(px(4.))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("安装位置"),
+                                    )
+                                    .child(self.render_path_row("程序", &self.paths.binary, cx))
+                                    .child(self.render_path_row("命令", &self.paths.bin_link, cx))
+                                    .child(
+                                        self.render_path_row("桌面入口", &self.paths.desktop_file, cx),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .gap_3()
+                                            .py(px(5.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("版本"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .child(format!("v{}", self.current_version)),
+                                            ),
+                                    ),
+                            )
+                            .when_some(self.error.as_deref(), |el, error| {
+                                el.child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_start()
+                                        .gap(px(8.))
+                                        .p_3()
+                                        .rounded_lg()
+                                        .bg(cx.theme().danger.opacity(0.12))
+                                        .border_1()
+                                        .border_color(cx.theme().danger.opacity(0.45))
+                                        .child(
+                                            Icon::new(IconName::CircleAlert)
+                                                .flex_none()
+                                                .size(px(18.))
+                                                .text_color(cx.theme().danger),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().danger)
+                                                .child(short_text(error, 360)),
+                                        ),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_end()
+                                    .child(
+                                        Button::new("install-gui")
+                                            .label(button_label)
+                                            .primary()
+                                            .loading(installing)
+                                            .disabled(installing)
+                                            .accessibility_label(button_label)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.start_install(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("安装 GUI 不需要 root 权限，也不会修改 /usr/bin 或后台服务。之后再次运行旧目录中的程序时，会自动比较版本并打开已安装版本，不会覆盖较新的安装。"),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn compact_home_path(path: &Path, home: &Path) -> String {
+    path.strip_prefix(home)
+        .map(|relative| {
+            if relative.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{}", relative.display())
+            }
+        })
+        .unwrap_or_else(|_| path.display().to_string())
+}
+
+fn configure_gpui(cx: &mut App, with_settings_shortcut: bool) {
+    gpui_kit::init(cx);
+    gpui_kit::component::set_locale("zh-CN");
+    if with_settings_shortcut {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("ctrl-w", CloseWindow, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+    } else {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-w", CloseWindow, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+    }
+    cx.on_action(|_: &CloseWindow, cx| {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
 pub fn run_gui() {
     if env::var_os("WAYLAND_DISPLAY").is_none() {
         eprintln!(
@@ -2238,6 +2628,59 @@ pub fn run_gui() {
         );
         return;
     }
+    let current_version = env!("CARGO_PKG_VERSION");
+    let paths = match InstallPaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("错误: {error}");
+            return;
+        }
+    };
+    let current_exe = match env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            open_install_gui(
+                paths,
+                current_version.to_string(),
+                Some(format!("无法确定当前程序位置：{error}")),
+            );
+            return;
+        }
+    };
+
+    match gui_install::plan_launch(&current_exe, current_version, &paths) {
+        LaunchPlan::RunMain => open_main_gui(None),
+        LaunchPlan::NeedsInstall { error } => {
+            open_install_gui(paths, current_version.to_string(), error);
+        }
+        LaunchPlan::UseInstalled { .. } => {
+            if let Err(error) = gui_install::exec_installed(&paths.binary) {
+                open_install_gui(paths, current_version.to_string(), Some(error));
+            }
+        }
+        LaunchPlan::UpdateAndUseInstalled { installed_version } => {
+            match gui_install::install_current_binary() {
+                Ok(installed) => {
+                    if let Err(error) =
+                        gui_install::exec_installed(&installed.paths.binary)
+                    {
+                        open_install_gui(
+                            installed.paths,
+                            current_version.to_string(),
+                            Some(error),
+                        );
+                    }
+                }
+                Err(error) => open_main_gui(Some(format!(
+                    "自动更新已安装版本（{installed_version} → {current_version}）失败：{error}。本次改用当前版本运行。"
+                ))),
+            }
+        }
+    }
+}
+
+fn open_main_gui(notice: Option<String>) {
+    crate::ensure_services();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (evt_tx, evt_rx) = mpsc::channel();
     spawn_worker(cmd_rx, evt_tx.clone());
@@ -2245,25 +2688,7 @@ pub fn run_gui() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
-            gpui_kit::init(cx);
-            gpui_kit::component::set_locale("zh-CN");
-            cx.bind_keys([
-                KeyBinding::new("ctrl-,", OpenSettings, None),
-                KeyBinding::new("ctrl-w", CloseWindow, None),
-                KeyBinding::new("ctrl-q", Quit, None),
-            ]);
-            cx.on_action(|_: &CloseWindow, cx| {
-                if let Some(window) = cx.active_window() {
-                    let _ = window.update(cx, |_, window, _| window.remove_window());
-                }
-            });
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
+            configure_gpui(cx, true);
 
             let bounds = Bounds::centered(None, size(px(460.), px(720.)), cx);
             let options = WindowOptions {
@@ -2282,7 +2707,31 @@ pub fn run_gui() {
                 Theme::sync_system_appearance(Some(window), cx);
                 let cmd_tx = cmd_tx.clone();
                 let evt_tx = evt_tx.clone();
-                cx.new(|cx| AppView::new(window, cx, cmd_tx, evt_tx, evt_rx))
+                cx.new(|cx| AppView::new(window, cx, cmd_tx, evt_tx, evt_rx, notice))
+            })
+            .detach_and_log_err(cx);
+        });
+}
+
+fn open_install_gui(paths: InstallPaths, current_version: String, error: Option<String>) {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            configure_gpui(cx, false);
+            let bounds = Bounds::centered(None, size(px(500.), px(620.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Leinux 安装".into()),
+                    ..Default::default()
+                }),
+                app_id: Some(APP_ID.into()),
+                window_min_size: Some(size(px(420.), px(520.))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+                cx.new(move |cx| InstallView::new(window, cx, paths, current_version, error))
             })
             .detach_and_log_err(cx);
         });

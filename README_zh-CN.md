@@ -21,6 +21,7 @@ Leinux 是一款使用 Rust 与 GPUI（`gpui-kit` / `gpui-component`）开发的
 - 🪶 **原生 GPU 渲染体验** — 主界面采用 GPUI（`gpui-kit` + `gpui-component`）原生渲染，非 Electron、非 WebView 套壳。
 - 🎯 **全局 / 按应用加速** — 可在 GPUI 控制台选择“仅加速所选应用”，维护进程名/可执行文件/命令行关键词列表；列表内的进程树进入 `leinux-games` cgroup 走加速，其它应用直连，也保留全局加速模式。
 - 🔄 **应用内重启服务** — 白名单与加速范围和账号/区服配置一起持久化；修改配置后直接通过应用内“重启 Leinux 服务”重置 daemon 与核心服务，无需重启电脑。
+- 💾 **个人目录安装与自动复用** — 打开 GPUI 界面时会检查 `~/.local/opt/leinux-gui/` 中的个人安装：首次使用提供初始化安装界面；已安装时自动比较版本，较新则更新，相同或较新则直接复用，不会降级。安装会创建 `~/.local/bin/leinux-gui`、用户桌面入口和图标，可从任意目录或应用菜单打开，无需 root 权限。
 - 🎮 **Steam 与进程级分流** — 在 Steam 启动项填入 `lgd %command%`（或终端执行 `lgd [-a 区服] <命令...>`），通过内核 `cgroup v2` 仅加速目标进程树（自动涵盖 Proton / Wine 子进程并回收逃逸子进程），对游戏内存零注入、不触发反作弊，日常浏览器与下载直连互不干扰。
 - ⏱️ **全自动时长托管** — 启动游戏或开启加速时自动恢复官网时长，退出游戏、手动停止或系统关机（`SIGTERM`）时自动拆毁隧道并暂停时长，杜绝忘关加速白扣时长。
 - 🌐 **双引擎一键弹窗登录** — 同时兼容 Chromium 全系与 Firefox 全系浏览器（含 Flatpak 版）小窗登录，无需安装手机雷神 App 即可完成裸机硬件绑定与凭证持久自动续期。
@@ -45,6 +46,8 @@ lgd -a jp %command%
 | 命令 | 功能说明 |
 | --- | --- |
 | `lgd` | 自动拉起后台服务并打开原生 GPUI 桌面控制面板。 |
+| `leinux --gui` | 检查个人 GUI 安装，必要时初始化/更新后打开控制面板。 |
+| `leinux --gui-install` | 将当前二进制安装或更新到 `~/.local/opt/leinux-gui/`。 |
 | `lgd [-a 区服] <命令...>` | 在独立 `cgroup v2` 隧道内专享加速运行程序，进程树全部退出后自动暂停官网时长。 |
 | `lgd --login` | 弹出官方登录小窗口，登录成功后自动完成设备绑定与凭证保存。 |
 | `lgd --list` | 按七大洲分类列出云端动态同步的全部可用区服及节点数。 |
@@ -72,6 +75,17 @@ git clone https://github.com/AsabaLazy/leinux.git
 cd leinux
 sudo ./install.sh
 ```
+
+### GPUI 个人界面安装
+
+在 Wayland 会话中直接运行已构建或下载的 `leinux`（或 `leinux --gui`），首次打开会进入初始化安装界面，将 GUI 安装到 `~/.local/opt/leinux-gui/`。也可以非交互执行：
+
+```bash
+./leinux --gui-install
+```
+
+安装后的命令入口为 `~/.local/bin/leinux-gui`，桌面入口为
+`~/.local/share/applications/io.github.asabalazy.leinux.desktop`。从旧目录或其他位置再次打开 Leinux 时，会优先复用已安装版本，并在当前二进制版本更新时自动更新；后台加速服务仍由系统级安装提供。
 
 ## 📄 许可证与声明
 
