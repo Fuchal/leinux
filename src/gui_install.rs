@@ -22,6 +22,18 @@ trap - EXIT HUP INT TERM
 systemctl restart leinux.service leinux-core.service
 "#;
 const INSTALL_SCRIPT: &[u8] = include_bytes!("../install.sh");
+const RUNTIME_UNINSTALL_SCRIPT: &str = r#"set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+systemctl stop leinux.service leinux-core.service 2>/dev/null || true
+systemctl disable leinux.service leinux-core.service 2>/dev/null || true
+rm -f /etc/systemd/system/leinux.service /etc/systemd/system/leinux-core.service
+systemctl daemon-reload 2>/dev/null || true
+systemctl reset-failed leinux.service leinux-core.service 2>/dev/null || true
+rm -f /etc/default/leinux /usr/share/polkit-1/rules.d/50-leinux.rules
+if [ -L /home/leigod ]; then rm -f /home/leigod; fi
+rm -rf /opt/leigod
+echo LEINUX_RUNTIME_REMOVED
+"#;
 const RUNTIME_FILES: &[(&str, &[u8], u32)] = &[
     (
         "assets/system/leinux.service",
@@ -184,6 +196,10 @@ pub fn install_runtime_environment() -> Result<(), String> {
     result
 }
 
+pub fn uninstall_runtime_environment() -> Result<(), String> {
+    run_pkexec_runtime_uninstall(&pkexec_program())
+}
+
 fn create_runtime_install_bundle(source: &Path) -> Result<PathBuf, String> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -248,7 +264,67 @@ fn run_pkexec_runtime_install(pkexec: &Path, script: &Path) -> Result<(), String
     ))
 }
 
+fn runtime_uninstall_args() -> Vec<OsString> {
+    vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        RUNTIME_UNINSTALL_SCRIPT.into(),
+    ]
+}
+
+fn run_pkexec_runtime_uninstall(pkexec: &Path) -> Result<(), String> {
+    let output = Command::new(pkexec)
+        .args(runtime_uninstall_args())
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|error| format!("无法启动 pkexec 系统授权：{error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(describe_runtime_uninstall_failure(
+        &stderr,
+        &stdout,
+        output.status.code(),
+    ))
+}
+
 fn describe_runtime_install_failure(stderr: &str, stdout: &str, exit_code: Option<i32>) -> String {
+    describe_runtime_failure(
+        stderr,
+        stdout,
+        exit_code,
+        "系统授权已取消，运行时环境未安装",
+        "系统授权失败或未通过，运行时环境未安装",
+        "运行时环境安装失败",
+    )
+}
+
+fn describe_runtime_uninstall_failure(
+    stderr: &str,
+    stdout: &str,
+    exit_code: Option<i32>,
+) -> String {
+    describe_runtime_failure(
+        stderr,
+        stdout,
+        exit_code,
+        "系统授权已取消，运行时依赖未卸载",
+        "系统授权失败或未通过，运行时依赖未卸载",
+        "卸载运行时依赖失败",
+    )
+}
+
+fn describe_runtime_failure(
+    stderr: &str,
+    stdout: &str,
+    exit_code: Option<i32>,
+    cancelled: &str,
+    auth_failed: &str,
+    failed_prefix: &str,
+) -> String {
     let stderr = stderr.trim();
     let stdout = stdout.trim();
     let combined = if stderr.is_empty() { stdout } else { stderr };
@@ -259,13 +335,13 @@ fn describe_runtime_install_failure(stderr: &str, stdout: &str, exit_code: Optio
         return "当前会话没有可用的系统授权代理（Polkit agent），无法弹出系统授权窗口".into();
     }
     if exit_code == Some(126) || lower.contains("request dismissed") {
-        return "系统授权已取消，运行时环境未安装".into();
+        return cancelled.into();
     }
     if exit_code == Some(127)
         || lower.contains("not authorized")
         || lower.contains("authentication failed")
     {
-        return "系统授权失败或未通过，运行时环境未安装".into();
+        return auth_failed.into();
     }
     let detail = combined
         .lines()
@@ -275,9 +351,9 @@ fn describe_runtime_install_failure(stderr: &str, stdout: &str, exit_code: Optio
         .unwrap_or("");
     let detail: String = detail.chars().take(300).collect();
     if detail.is_empty() {
-        "运行时环境安装失败，请检查网络、包管理器输出或系统日志".into()
+        format!("{failed_prefix}，请检查网络、包管理器输出或系统日志")
     } else {
-        format!("运行时环境安装失败：{detail}")
+        format!("{failed_prefix}：{detail}")
     }
 }
 
@@ -638,5 +714,39 @@ mod tests {
             Some(100)
         )
         .contains("运行时环境安装失败：E: Unable to locate package curl"));
+    }
+
+    #[test]
+    fn runtime_uninstall_is_scoped_and_preserves_app_and_user_config() {
+        let args = runtime_uninstall_args();
+        assert_eq!(args[0], "/bin/sh");
+        assert_eq!(args[1], "-c");
+        assert_eq!(args[2], RUNTIME_UNINSTALL_SCRIPT);
+        assert!(
+            RUNTIME_UNINSTALL_SCRIPT.contains("systemctl stop leinux.service leinux-core.service")
+        );
+        assert!(RUNTIME_UNINSTALL_SCRIPT
+            .contains("systemctl disable leinux.service leinux-core.service"));
+        assert!(RUNTIME_UNINSTALL_SCRIPT.contains("/etc/systemd/system/leinux.service"));
+        assert!(RUNTIME_UNINSTALL_SCRIPT.contains("rm -rf /opt/leigod"));
+        assert!(!RUNTIME_UNINSTALL_SCRIPT.contains("/usr/bin/leinux"));
+        assert!(!RUNTIME_UNINSTALL_SCRIPT.contains("/var/lib/leigod"));
+        assert!(!RUNTIME_UNINSTALL_SCRIPT.contains("/usr/share/applications"));
+    }
+
+    #[test]
+    fn maps_runtime_uninstall_failures() {
+        assert_eq!(
+            describe_runtime_uninstall_failure(
+                "Error executing command as another user: Request dismissed",
+                "",
+                Some(126)
+            ),
+            "系统授权已取消，运行时依赖未卸载"
+        );
+        assert!(
+            describe_runtime_uninstall_failure("failed to stop leinux.service", "", Some(1))
+                .contains("卸载运行时依赖失败：failed to stop leinux.service")
+        );
     }
 }

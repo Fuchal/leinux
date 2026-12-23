@@ -36,6 +36,7 @@ enum BusyOp {
     RefreshNodes,
     RestartService,
     RuntimeInstall,
+    RuntimeUninstall,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +63,7 @@ struct WorkerTask {
     fetch_apps: bool,
     restart_services: bool,
     runtime_install: bool,
+    runtime_uninstall: bool,
 }
 
 impl WorkerTask {
@@ -81,6 +83,7 @@ impl WorkerTask {
             fetch_apps: false,
             restart_services: false,
             runtime_install: false,
+            runtime_uninstall: false,
         }
     }
 
@@ -100,6 +103,7 @@ impl WorkerTask {
             fetch_apps: true,
             restart_services: false,
             runtime_install: false,
+            runtime_uninstall: false,
         }
     }
 
@@ -119,6 +123,7 @@ impl WorkerTask {
             fetch_apps: false,
             restart_services: true,
             runtime_install: false,
+            runtime_uninstall: false,
         }
     }
 
@@ -138,6 +143,27 @@ impl WorkerTask {
             fetch_apps: false,
             restart_services: false,
             runtime_install: true,
+            runtime_uninstall: false,
+        }
+    }
+
+    fn uninstall_runtime() -> Self {
+        Self {
+            method: "",
+            path: "",
+            body: Value::Null,
+            timeout_ms: 0,
+            check: CheckMode::None,
+            busy: None,
+            refresh_acct: false,
+            reset_rev: false,
+            ok_toast: None,
+            err_toast: "",
+            snapshot_after: false,
+            fetch_apps: false,
+            restart_services: false,
+            runtime_install: false,
+            runtime_uninstall: true,
         }
     }
 
@@ -181,6 +207,7 @@ enum WorkerEvent {
     AppsError(String),
     ServiceRestarted { ok: bool, detail: String },
     RuntimeInstalled { ok: bool, detail: String },
+    RuntimeUninstalled { ok: bool, detail: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -234,6 +261,8 @@ struct AppView {
     profiles: Vec<ProfileSummary>,
     account: AccountSnapshot,
     connected: bool,
+    runtime_present: bool,
+    runtime_uninstall_pending: bool,
     selected_area: String,
 
     region_search: Entity<InputState>,
@@ -307,6 +336,14 @@ fn run_worker_task(t: WorkerTask, evt_tx: &mpsc::Sender<WorkerEvent>, known_rev:
                 thread::sleep(Duration::from_millis(150));
             }
         }
+        return;
+    }
+    if t.runtime_uninstall {
+        let (ok, detail) = match gui_install::uninstall_runtime_environment() {
+            Ok(()) => (true, String::new()),
+            Err(error) => (false, error),
+        };
+        let _ = evt_tx.send(WorkerEvent::RuntimeUninstalled { ok, detail });
         return;
     }
     if t.restart_services {
@@ -646,6 +683,8 @@ impl AppView {
                             WorkerEvent::RuntimeInstalled { ok, detail } => {
                                 this.clear_busy(BusyOp::RuntimeInstall);
                                 if ok {
+                                    this.runtime_present = true;
+                                    this.runtime_uninstall_pending = false;
                                     window.push_notification(
                                         Notification::success("运行时环境安装完成"),
                                         cx,
@@ -657,6 +696,33 @@ impl AppView {
                                         "安装运行时环境失败".to_string()
                                     } else {
                                         format!("安装运行时环境失败：{detail}")
+                                    };
+                                    window.push_notification(Notification::warning(msg), cx);
+                                }
+                                cx.notify();
+                            }
+                            WorkerEvent::RuntimeUninstalled { ok, detail } => {
+                                this.clear_busy(BusyOp::RuntimeUninstall);
+                                if ok {
+                                    this.runtime_present = false;
+                                    this.runtime_uninstall_pending = false;
+                                    this.connected = false;
+                                    this.snap.service_active = false;
+                                    this.snap.is_accelerating = false;
+                                    this.snap.service_state = "未安装".into();
+                                    this.snap.version.clear();
+                                    this.snap.tun_interface.clear();
+                                    this.apps_loaded = false;
+                                    window.push_notification(
+                                        Notification::success("运行时依赖已卸载"),
+                                        cx,
+                                    );
+                                } else {
+                                    let detail = short_text(detail.trim(), 180);
+                                    let msg = if detail.is_empty() {
+                                        "卸载运行时依赖失败".to_string()
+                                    } else {
+                                        format!("卸载运行时依赖失败：{detail}")
                                     };
                                     window.push_notification(Notification::warning(msg), cx);
                                 }
@@ -689,6 +755,8 @@ impl AppView {
             profiles: Vec::new(),
             account: AccountSnapshot::default(),
             connected: false,
+            runtime_present: gui_install::runtime_environment_present(),
+            runtime_uninstall_pending: false,
             selected_area: String::new(),
             region_search,
             token_input,
@@ -1171,12 +1239,26 @@ impl AppView {
     }
 
     fn install_runtime(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy(BusyOp::RuntimeInstall) {
+        if self.is_busy(BusyOp::RuntimeInstall) || self.is_busy(BusyOp::RuntimeUninstall) {
             return;
         }
+        self.runtime_uninstall_pending = false;
         self.set_busy(BusyOp::RuntimeInstall, "运行时环境", cx);
         self.save_app_settings();
         self.send(WorkerTask::install_runtime());
+    }
+
+    fn uninstall_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy(BusyOp::RuntimeInstall)
+            || self.is_busy(BusyOp::RuntimeUninstall)
+            || !self.runtime_present
+        {
+            return;
+        }
+        self.runtime_uninstall_pending = false;
+        self.set_busy(BusyOp::RuntimeUninstall, "卸载运行时", cx);
+        self.save_app_settings();
+        self.send(WorkerTask::uninstall_runtime());
     }
 
     fn repair_device(&mut self) {
@@ -1267,7 +1349,8 @@ impl AppView {
             && self.snap.service_active
             && !self.profiles.is_empty()
             && !self.is_busy(BusyOp::RestartService)
-            && !self.is_busy(BusyOp::RuntimeInstall);
+            && !self.is_busy(BusyOp::RuntimeInstall)
+            && !self.is_busy(BusyOp::RuntimeUninstall);
 
         let (title, sub, active, btn_label, btn_loading, btn_enabled, btn_danger) = if busy_start {
             (
@@ -1323,16 +1406,18 @@ impl AppView {
                 true,
             )
         } else {
-            let title = if !self.connected {
-                "正在连接服务…"
+            let (title, sub) = if !self.runtime_present {
+                ("运行时未安装", "请在首选项 → 运行时环境中安装依赖")
+            } else if !self.connected {
+                ("正在连接服务…", "非官方的雷神加速器 Linux 客户端")
             } else if self.snap.service_active {
-                "未加速"
+                ("未加速", "非官方的雷神加速器 Linux 客户端")
             } else {
-                "服务未运行"
+                ("服务未运行", "非官方的雷神加速器 Linux 客户端")
             };
             (
                 title.to_string(),
-                "非官方的雷神加速器 Linux 客户端".to_string(),
+                sub.to_string(),
                 false,
                 "启动加速".to_string(),
                 false,
@@ -2120,7 +2205,8 @@ impl AppView {
         let refresh_busy = self.is_busy(BusyOp::RefreshNodes);
         let restart_busy = self.is_busy(BusyOp::RestartService);
         let runtime_busy = self.is_busy(BusyOp::RuntimeInstall);
-        let runtime_present = gui_install::runtime_environment_present();
+        let runtime_uninstall_busy = self.is_busy(BusyOp::RuntimeUninstall);
+        let runtime_present = self.runtime_present;
         let runtime_subtitle = if runtime_present {
             "已检测到 /opt/leigod 与系统服务；可重新安装或修复雷神核心、systemd 服务、Polkit 规则和系统库（会短暂断开当前加速）"
         } else {
@@ -2283,6 +2369,48 @@ impl AppView {
         let runtime_section =
             section_card(cx)
                 .child(card_title("运行时环境", cx))
+                .when(self.runtime_uninstall_pending, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_3()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(cx.theme().danger.opacity(0.10))
+                            .border_1()
+                            .border_color(cx.theme().danger.opacity(0.35))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child("确定卸载运行时依赖？将停止并移除 systemd 服务、/opt/leigod、Polkit 规则和 /etc/default/leinux。应用可执行文件、桌面入口和 /var/lib/leigod 用户配置会保留。"),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("cancel-runtime-uninstall")
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.runtime_uninstall_pending = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("confirm-runtime-uninstall")
+                                            .label("确认卸载")
+                                            .danger()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.uninstall_runtime(cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
                 .child(action_row(
                     "安装 / 修复运行时依赖",
                     runtime_subtitle,
@@ -2293,8 +2421,28 @@ impl AppView {
                             "系统授权安装"
                         })
                         .loading(runtime_busy)
-                        .disabled(runtime_busy)
+                        .disabled(runtime_busy || runtime_uninstall_busy)
                         .on_click(cx.listener(|this, _, _, cx| this.install_runtime(cx))),
+                    cx,
+                ))
+                .child(action_row(
+                    "卸载运行时依赖",
+                    "停止并移除 /opt/leigod、systemd 服务、Polkit 规则和 /etc/default/leinux；保留应用可执行文件与 /var/lib/leigod 用户配置",
+                    Button::new("uninstall-runtime-env")
+                        .label(if runtime_uninstall_busy {
+                            "卸载中…"
+                        } else if !runtime_present {
+                            "未安装"
+                        } else {
+                            "卸载"
+                        })
+                        .danger()
+                        .loading(runtime_uninstall_busy)
+                        .disabled(runtime_busy || runtime_uninstall_busy || !runtime_present)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.runtime_uninstall_pending = true;
+                            cx.notify();
+                        })),
                     cx,
                 ));
 
