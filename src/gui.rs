@@ -37,6 +37,7 @@ enum BusyOp {
     RestartService,
     RuntimeInstall,
     RuntimeUninstall,
+    SystemUpdate,
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +219,18 @@ enum Page {
     Settings,
 }
 
+#[derive(Clone, Debug)]
+enum LaunchStep {
+    SwitchLoading {
+        system_version: String,
+        system_is_newer: bool,
+    },
+    UpdateSystem {
+        system_version: Option<String>,
+    },
+    SystemMissing,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AccelScope {
     Global,
@@ -267,6 +280,8 @@ struct AppView {
     runtime_prompt: Option<RuntimeStatus>,
     runtime_prompt_error: Option<String>,
     runtime_uninstall_pending: bool,
+    launch_step: Option<LaunchStep>,
+    launch_error: Option<String>,
     selected_area: String,
 
     region_search: Entity<InputState>,
@@ -301,6 +316,33 @@ fn format_bytes(bytes: f64, decimals: usize) -> String {
     } else {
         format!("{:.*} GB", decimals, n / 1_073_741_824.0)
     }
+}
+
+fn brand_label(theme: &Theme) -> Div {
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    h_flex()
+        .items_end()
+        .gap(px(6.))
+        .child(
+            div()
+                .id("header-title")
+                .test_support()
+                .role(Role::Label)
+                .aria_value("Leinux")
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Leinux"),
+        )
+        .child(
+            div()
+                .id("header-version")
+                .test_support()
+                .role(Role::Label)
+                .aria_value(version.clone())
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(version),
+        )
 }
 
 fn fetch_snapshot(known_rev: u64, include_account: bool) -> Option<DaemonSnapshot> {
@@ -567,6 +609,7 @@ impl AppView {
         cmd_tx: mpsc::Sender<WorkerTask>,
         evt_tx: mpsc::Sender<WorkerEvent>,
         evt_rx: mpsc::Receiver<WorkerEvent>,
+        initial_launch: Option<LaunchStep>,
     ) -> Self {
         let region_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索地区、大洲或缩写（如 jp、hk）…")
@@ -758,27 +801,7 @@ impl AppView {
         })
         .detach();
 
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            let status = cx
-                .background_executor()
-                .spawn(async { gui_install::runtime_environment_status() })
-                .await;
-            let _ = this.update_in(cx, |this, _window, cx| {
-                this.runtime_loading = false;
-                this.runtime_present = !matches!(&status, RuntimeStatus::Missing);
-                this.runtime_status = Some(status.clone());
-                if !matches!(&status, RuntimeStatus::Current { .. }) {
-                    this.runtime_prompt = Some(status);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-
-        let view = Self {
+        let mut view = Self {
             cmd_tx,
             evt_tx,
             _subs: vec![
@@ -794,10 +817,12 @@ impl AppView {
             connected: false,
             runtime_present: gui_install::runtime_environment_present(),
             runtime_status: None,
-            runtime_loading: true,
+            runtime_loading: false,
             runtime_prompt: None,
             runtime_prompt_error: None,
             runtime_uninstall_pending: false,
+            launch_step: initial_launch,
+            launch_error: None,
             selected_area: String::new(),
             region_search,
             token_input,
@@ -819,11 +844,103 @@ impl AppView {
             speed_text: "—".into(),
         };
         view.send(WorkerTask::get_apps());
+        view.begin_launch_flow(cx);
         view
     }
 
     fn send(&self, task: WorkerTask) {
         let _ = self.cmd_tx.send(task);
+    }
+
+    fn begin_launch_flow(&mut self, cx: &mut Context<Self>) {
+        match self.launch_step.clone() {
+            None => self.start_runtime_check(cx),
+            Some(LaunchStep::SwitchLoading {
+                system_is_newer, ..
+            }) => {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if system_is_newer {
+                            if let Err(error) = gui_install::exec_system_gui() {
+                                this.launch_error = Some(error);
+                                cx.notify();
+                            }
+                        } else {
+                            this.launch_step = None;
+                            this.launch_error = None;
+                            this.start_runtime_check(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            Some(LaunchStep::UpdateSystem { .. } | LaunchStep::SystemMissing) => {}
+        }
+    }
+
+    fn start_runtime_check(&mut self, cx: &mut Context<Self>) {
+        self.runtime_loading = true;
+        self.runtime_prompt = None;
+        self.runtime_prompt_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let status = cx
+                .background_executor()
+                .spawn(async { gui_install::runtime_environment_status() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.runtime_loading = false;
+                this.runtime_present = !matches!(&status, RuntimeStatus::Missing);
+                this.runtime_status = Some(status.clone());
+                if !matches!(&status, RuntimeStatus::Current { .. }) {
+                    this.runtime_prompt = Some(status);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_system_update(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy(BusyOp::SystemUpdate) {
+            return;
+        }
+        self.launch_error = None;
+        self.set_busy(BusyOp::SystemUpdate, "系统授权", cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { gui_install::update_system_daemon() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_busy(BusyOp::SystemUpdate);
+                match result {
+                    Ok(()) => {
+                        this.launch_step = None;
+                        this.launch_error = None;
+                        this.start_runtime_check(cx);
+                    }
+                    Err(error) => {
+                        this.launch_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_system_now(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = gui_install::exec_system_gui() {
+            self.launch_error = Some(error);
+            cx.notify();
+        }
     }
 
     fn is_busy(&self, op: BusyOp) -> bool {
@@ -1321,6 +1438,8 @@ impl AppView {
             Page::Apps => "加速应用",
             Page::Settings => "首选项",
         };
+        let startup_active =
+            self.launch_step.is_some() || self.runtime_loading || self.runtime_prompt.is_some();
         h_flex()
             .h(px(54.))
             .flex_none()
@@ -1346,31 +1465,20 @@ impl AppView {
                                 })),
                         )
                     })
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .when(self.page == Page::Main, |el| {
-                                el.child(
-                                    div()
-                                        .id("header-version")
-                                        .test_support()
-                                        .role(Role::Label)
-                                        .aria_value(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                                )
-                            }),
-                    )
+                    .child(if self.page == Page::Main {
+                        brand_label(cx.theme()).into_any_element()
+                    } else {
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title)
+                            .into_any_element()
+                    })
                     .when(
-                        self.page == Page::Main && self.connected && !self.snap.service_active,
+                        self.page == Page::Main
+                            && self.connected
+                            && !self.snap.service_active
+                            && !startup_active,
                         |el| {
                             el.child(
                                 div()
@@ -1385,7 +1493,7 @@ impl AppView {
                         },
                     ),
             )
-            .when(self.page == Page::Main, |el| {
+            .when(self.page == Page::Main && !startup_active, |el| {
                 el.child(
                     Button::new("open-settings")
                         .ghost()
@@ -1408,7 +1516,8 @@ impl AppView {
             && !self.profiles.is_empty()
             && !self.is_busy(BusyOp::RestartService)
             && !self.is_busy(BusyOp::RuntimeInstall)
-            && !self.is_busy(BusyOp::RuntimeUninstall);
+            && !self.is_busy(BusyOp::RuntimeUninstall)
+            && !self.is_busy(BusyOp::SystemUpdate);
 
         let (title, sub, active, btn_label, btn_loading, btn_enabled, btn_danger) = if busy_start {
             (
@@ -2569,18 +2678,367 @@ impl AppView {
             )
     }
 
+    fn render_launch_step(&self, step: &LaunchStep, cx: &mut Context<Self>) -> AnyElement {
+        let error = self.launch_error.as_deref();
+        match step {
+            LaunchStep::SwitchLoading {
+                system_version,
+                system_is_newer,
+            } => {
+                let status = if error.is_some() {
+                    "无法打开系统 Leinux"
+                } else if *system_is_newer {
+                    "正在打开较新的系统版本…"
+                } else {
+                    "正在打开系统 Leinux…"
+                };
+                let subtitle = if *system_is_newer {
+                    format!(
+                        "系统已安装较新的 Leinux {system_version}，正在切换到系统版本（当前 {}）",
+                        env!("CARGO_PKG_VERSION")
+                    )
+                } else {
+                    format!(
+                        "系统已安装 Leinux {system_version}，正在切换到系统版本（当前 {}）",
+                        env!("CARGO_PKG_VERSION")
+                    )
+                };
+                h_flex()
+                    .id("launch-switch-loading")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(status.to_string())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.))
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .when(error.is_none(), |el| {
+                                el.child(
+                                    h_flex()
+                                        .size(px(44.))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_lg()
+                                        .bg(cx.theme().primary.opacity(0.12))
+                                        .child(
+                                            Spinner::new()
+                                                .with_size(px(26.))
+                                                .color(cx.theme().primary),
+                                        ),
+                                )
+                            })
+                            .when(error.is_some(), |el| {
+                                el.child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .size(px(30.))
+                                        .text_color(cx.theme().danger),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(status),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(subtitle),
+                            )
+                            .when_some(error, |el, error| {
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .max_w(px(420.))
+                                        .gap(px(10.))
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_start()
+                                                .gap(px(8.))
+                                                .p_3()
+                                                .rounded_lg()
+                                                .bg(cx.theme().danger.opacity(0.12))
+                                                .border_1()
+                                                .border_color(cx.theme().danger.opacity(0.45))
+                                                .child(
+                                                    Icon::new(IconName::CircleAlert)
+                                                        .flex_none()
+                                                        .size(px(18.))
+                                                        .text_color(cx.theme().danger),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().danger)
+                                                        .child(short_text(error, 280)),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .justify_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("launch-system-version")
+                                                        .label("重试打开系统版本")
+                                                        .primary()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.open_system_now(cx)
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("close-launch-view")
+                                                        .label("退出")
+                                                        .on_click(cx.listener(|_, _, _, cx| {
+                                                            cx.quit()
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+            LaunchStep::UpdateSystem { system_version } => {
+                let busy = self.is_busy(BusyOp::SystemUpdate);
+                let title = "更新系统 Leinux";
+                let description = match system_version {
+                    Some(system_version) => format!(
+                        "系统已安装 Leinux {system_version}，当前程序为 {}。点击“系统授权更新并启动”后将通过系统授权更新 /usr/bin/leinux 并重启服务；也可以跳过更新，直接启动当前系统版本。",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    None => format!(
+                        "无法读取系统 Leinux 版本。点击“系统授权更新并启动”后将重新安装 /usr/bin/leinux；也可以跳过更新，直接启动当前系统版本。当前程序版本为 {}。",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                };
+                let action_label = if busy {
+                    "等待系统授权…"
+                } else if error.is_some() {
+                    "重试系统授权更新"
+                } else {
+                    "系统授权更新并启动"
+                };
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.))
+                    .child(
+                        v_flex()
+                            .id("system-update-prompt")
+                            .test_support()
+                            .role(Role::Dialog)
+                            .aria_label(title)
+                            .w_full()
+                            .max_w(px(520.))
+                            .p_5()
+                            .gap(px(12.))
+                            .rounded_lg()
+                            .bg(cx.theme().tokens.group_box.background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .items_start()
+                                    .gap(px(10.))
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .size(px(38.))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_lg()
+                                            .bg(cx.theme().primary.opacity(0.14))
+                                            .child(
+                                                Icon::new(IconName::HardDrive)
+                                                    .size(px(20.))
+                                                    .text_color(cx.theme().primary),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(description),
+                                            ),
+                                    ),
+                            )
+                            .when(busy, |el| {
+                                el.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            Spinner::new()
+                                                .with_size(px(18.))
+                                                .color(cx.theme().primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(
+                                                    "请在系统授权窗口中完成验证；取消授权后可重试或跳过更新。",
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when_some(error, |el, error| {
+                                el.child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_start()
+                                        .gap(px(8.))
+                                        .p_3()
+                                        .rounded_lg()
+                                        .bg(cx.theme().danger.opacity(0.12))
+                                        .border_1()
+                                        .border_color(cx.theme().danger.opacity(0.45))
+                                        .child(
+                                            Icon::new(IconName::CircleAlert)
+                                                .flex_none()
+                                                .size(px(18.))
+                                                .text_color(cx.theme().danger),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().danger)
+                                                .child(short_text(error, 300)),
+                                        ),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_end()
+                                    .gap_2()
+                                    .when(!busy, |el| {
+                                        el.child(
+                                            Button::new("skip-system-update")
+                                                .label("跳过更新")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_system_now(cx)
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("start-system-update")
+                                            .label(action_label)
+                                            .primary()
+                                            .loading(busy)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_system_update(cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            LaunchStep::SystemMissing => h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .child(
+                    v_flex()
+                        .id("system-missing-prompt")
+                        .test_support()
+                        .role(Role::Dialog)
+                        .aria_label("未找到系统 Leinux")
+                        .w_full()
+                        .max_w(px(520.))
+                        .p_5()
+                        .gap(px(12.))
+                        .rounded_lg()
+                        .bg(cx.theme().tokens.group_box.background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .flex_none()
+                                        .size(px(28.))
+                                        .text_color(cx.theme().danger),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("未找到系统 Leinux"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(
+                                                    "未检测到 /usr/bin/leinux。请先运行项目中的 install.sh 完成系统安装，再重新打开 Leinux。",
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .child(
+                                    Button::new("close-launch-view")
+                                        .label("退出")
+                                        .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        }
+    }
+
     fn render_runtime_checking(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
+        h_flex()
             .id("runtime-checking-overlay")
             .test_support()
             .role(Role::Label)
             .aria_label("正在检查运行时环境")
-            .absolute()
-            .inset_0()
-            .occlude()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .items_center()
             .justify_center()
-            .bg(cx.theme().background)
             .child(
                 v_flex()
                     .items_center()
@@ -2641,26 +3099,25 @@ impl AppView {
             action_label
         };
 
-        v_flex()
+        h_flex()
             .id("runtime-startup-prompt")
             .test_support()
             .role(Role::Dialog)
             .aria_label(title.to_string())
-            .absolute()
-            .inset_0()
-            .occlude()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .items_center()
             .justify_center()
-            .px(px(16.))
-            .bg(cx.theme().overlay)
+            .p(px(24.))
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(480.))
+                    .max_w(px(520.))
                     .p_5()
                     .gap(px(12.))
                     .rounded_lg()
-                    .bg(cx.theme().background)
+                    .bg(cx.theme().tokens.group_box.background)
                     .border_1()
                     .border_color(cx.theme().border)
                     .child(
@@ -2748,7 +3205,7 @@ impl AppView {
                             .gap_2()
                             .child(
                                 Button::new("skip-runtime-startup")
-                                    .label("稍后")
+                                    .label("跳过更新")
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.runtime_prompt = None;
@@ -2775,22 +3232,33 @@ impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
-        let runtime_overlay = if self.runtime_loading {
-            Some(self.render_runtime_checking(cx).into_any_element())
+        let content = if let Some(step) = self.launch_step.clone() {
+            self.render_launch_step(&step, cx).into_any_element()
+        } else if self.runtime_loading {
+            self.render_runtime_checking(cx).into_any_element()
+        } else if let Some(status) = self.runtime_prompt.clone() {
+            self.render_runtime_prompt(&status, cx).into_any_element()
         } else {
-            self.runtime_prompt
-                .clone()
-                .map(|status| self.render_runtime_prompt(&status, cx).into_any_element())
+            match self.page {
+                Page::Main => self.render_main(cx).into_any_element(),
+                Page::Regions => self.render_regions(cx).into_any_element(),
+                Page::Apps => self.render_apps(cx).into_any_element(),
+                Page::Settings => self.render_settings(cx).into_any_element(),
+            }
         };
         v_flex()
             .size_full()
-            .relative()
             .bg(bg)
             .text_color(fg)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-                this.page = Page::Settings;
-                cx.notify();
+                if this.launch_step.is_none()
+                    && !this.runtime_loading
+                    && this.runtime_prompt.is_none()
+                {
+                    this.page = Page::Settings;
+                    cx.notify();
+                }
             }))
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
@@ -2799,467 +3267,8 @@ impl Render for AppView {
                 cx.quit();
             })
             .child(self.render_header(cx))
-            .child(match self.page {
-                Page::Main => self.render_main(cx).into_any_element(),
-                Page::Regions => self.render_regions(cx).into_any_element(),
-                Page::Apps => self.render_apps(cx).into_any_element(),
-                Page::Settings => self.render_settings(cx).into_any_element(),
-            })
-            .when_some(runtime_overlay, |el, overlay| el.child(overlay))
+            .child(content)
     }
-}
-
-#[derive(Clone, Debug)]
-enum LaunchViewMode {
-    UseSystem {
-        system_version: String,
-        system_is_newer: bool,
-        current_version: String,
-    },
-    UpdateSystem {
-        system_version: Option<String>,
-        current_version: String,
-    },
-    SystemMissing {
-        current_version: String,
-    },
-}
-
-struct LaunchView {
-    mode: LaunchViewMode,
-    busy: bool,
-    error: Option<String>,
-    focus_handle: FocusHandle,
-}
-
-impl LaunchView {
-    fn new(window: &mut Window, cx: &mut Context<Self>, mode: LaunchViewMode) -> Self {
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        match &mode {
-            LaunchViewMode::UseSystem { .. } => {
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(900))
-                        .await;
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        if let Err(error) = gui_install::exec_system_gui() {
-                            this.error = Some(error);
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }
-            LaunchViewMode::UpdateSystem { .. } | LaunchViewMode::SystemMissing { .. } => {}
-        }
-        Self {
-            mode,
-            busy: false,
-            error: None,
-            focus_handle,
-        }
-    }
-
-    fn open_system_now(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = gui_install::exec_system_gui() {
-            self.error = Some(error);
-            cx.notify();
-        }
-    }
-
-    fn start_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.error = None;
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async { gui_install::update_system_daemon() })
-                .await;
-            let _ = this.update_in(cx, |this, _window, cx| match result {
-                Ok(()) => {
-                    if let Err(error) = gui_install::exec_system_gui() {
-                        this.busy = false;
-                        this.error = Some(error);
-                        cx.notify();
-                    }
-                }
-                Err(error) => {
-                    this.busy = false;
-                    this.error = Some(error);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-}
-
-impl Render for LaunchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-
-        if let LaunchViewMode::UseSystem {
-            system_version,
-            system_is_newer,
-            current_version,
-        } = &self.mode
-        {
-            return render_launch_loading(
-                self,
-                system_version,
-                *system_is_newer,
-                current_version,
-                cx,
-            );
-        }
-
-        let (icon, title, description, show_update, show_error) = match &self.mode {
-            LaunchViewMode::UseSystem { .. } => unreachable!(),
-                LaunchViewMode::UpdateSystem {
-                    system_version,
-                    current_version,
-                } => {
-                    let description = match system_version {
-                        Some(system_version) => format!(
-                            "系统已安装 Leinux {system_version}，当前程序为 {current_version}。点击下方按钮后，将调用系统授权把 /usr/bin/leinux 更新到 {current_version}，完成后面板会自动切换到系统版本。"
-                        ),
-                        None => "无法读取系统 Leinux 版本。点击下方按钮后，将调用系统授权重新安装 /usr/bin/leinux，完成后面板会自动切换到系统版本。".to_string(),
-                    };
-                    (
-                        IconName::HardDrive,
-                        "更新系统 Leinux".to_string(),
-                        description,
-                        true,
-                        true,
-                    )
-                }
-                LaunchViewMode::SystemMissing { current_version } => (
-                    IconName::CircleAlert,
-                    "未找到系统 Leinux".to_string(),
-                    format!(
-                        "未检测到 /usr/bin/leinux。请先运行项目中的 install.sh 完成系统安装，再重新打开 Leinux。当前程序版本为 {current_version}。"
-                    ),
-                    false,
-                    false,
-                ),
-            };
-
-        let busy = self.busy;
-        let error = if show_error {
-            self.error.as_deref()
-        } else {
-            None
-        };
-        let action_label = if show_update {
-            if busy {
-                "等待系统授权…"
-            } else if self.error.is_some() {
-                "重试系统授权更新"
-            } else {
-                "系统授权更新并启动"
-            }
-        } else {
-            "退出"
-        };
-        let primary_action = if show_update {
-            Button::new("start-system-update")
-                .label(action_label)
-                .primary()
-                .loading(busy)
-                .disabled(busy)
-                .on_click(cx.listener(|this, _, window, cx| this.start_update(window, cx)))
-                .into_any_element()
-        } else {
-            Button::new("close-launch-view")
-                .label(action_label)
-                .on_click(cx.listener(|_, _, _, cx| cx.quit()))
-                .into_any_element()
-        };
-
-        v_flex()
-            .size_full()
-            .bg(bg)
-            .text_color(fg)
-            .track_focus(&self.focus_handle)
-            .on_action(|_: &CloseWindow, window, _| {
-                window.remove_window();
-            })
-            .on_action(|_: &Quit, _, cx| {
-                cx.quit();
-            })
-            .child(
-                h_flex()
-                    .h(px(54.))
-                    .flex_none()
-                    .px(px(16.))
-                    .gap(px(8.))
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Icon::new(IconName::HardDrive)
-                            .size(px(18.))
-                            .text_color(cx.theme().primary),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Leinux"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .p(px(24.))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(520.))
-                            .p_5()
-                            .gap(px(14.))
-                            .rounded_lg()
-                            .bg(cx.theme().tokens.group_box.background)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                h_flex()
-                                    .items_start()
-                                    .gap(px(12.))
-                                    .child(
-                                        h_flex()
-                                            .flex_none()
-                                            .size(px(40.))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded_lg()
-                                            .bg(cx.theme().primary.opacity(0.14))
-                                            .child(
-                                                Icon::new(icon)
-                                                    .size(px(21.))
-                                                    .text_color(cx.theme().primary),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(4.))
-                                            .child(
-                                                div()
-                                                    .text_xl()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(description),
-                                            ),
-                                    ),
-                            )
-                            .when(show_update && busy, |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(
-                                            "请在系统授权窗口中完成验证；取消授权后可在此重试。",
-                                        ),
-                                )
-                            })
-                            .when_some(error, |el, error| {
-                                el.child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_start()
-                                        .gap(px(8.))
-                                        .p_3()
-                                        .rounded_lg()
-                                        .bg(cx.theme().danger.opacity(0.12))
-                                        .border_1()
-                                        .border_color(cx.theme().danger.opacity(0.45))
-                                        .child(
-                                            Icon::new(IconName::CircleAlert)
-                                                .flex_none()
-                                                .size(px(18.))
-                                                .text_color(cx.theme().danger),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().danger)
-                                                .child(short_text(error, 320)),
-                                        ),
-                                )
-                            })
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_end()
-                                    .gap_2()
-                                    .when(show_update && !busy, |el| {
-                                        el.child(
-                                            Button::new("close-launch-view")
-                                                .label("退出")
-                                                .on_click(cx.listener(|_, _, _, cx| cx.quit())),
-                                        )
-                                    })
-                                    .child(primary_action),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-}
-
-fn render_launch_loading(
-    view: &LaunchView,
-    system_version: &str,
-    system_is_newer: bool,
-    current_version: &str,
-    cx: &mut Context<LaunchView>,
-) -> AnyElement {
-    let error = view.error.as_deref();
-    let status = if error.is_some() {
-        "无法打开系统 Leinux"
-    } else if system_is_newer {
-        "正在打开系统版本…"
-    } else {
-        "正在打开系统 Leinux…"
-    };
-    let subtitle = if system_is_newer {
-        format!(
-            "检测到较新的系统 Leinux {system_version}，正在切换到系统版本（当前 {current_version}）"
-        )
-    } else {
-        format!("系统已安装 Leinux {system_version}，正在切换到系统版本（当前 {current_version}）")
-    };
-
-    v_flex()
-        .size_full()
-        .bg(cx.theme().background)
-        .text_color(cx.theme().foreground)
-        .track_focus(&view.focus_handle)
-        .on_action(|_: &CloseWindow, window, _| {
-            window.remove_window();
-        })
-        .on_action(|_: &Quit, _, cx| {
-            cx.quit();
-        })
-        .child(
-            h_flex()
-                .flex_1()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .child(
-                    v_flex()
-                        .id("launch-loading-view")
-                        .test_support()
-                        .role(Role::Label)
-                        .aria_label("正在打开系统 Leinux")
-                        .items_center()
-                        .gap(px(12.))
-                        .when(error.is_none(), |el| {
-                            el.child(
-                                h_flex()
-                                    .size(px(44.))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_lg()
-                                    .bg(cx.theme().primary.opacity(0.12))
-                                    .child(
-                                        Spinner::new().with_size(px(26.)).color(cx.theme().primary),
-                                    ),
-                            )
-                        })
-                        .when(error.is_some(), |el| {
-                            el.child(
-                                Icon::new(IconName::CircleAlert)
-                                    .size(px(30.))
-                                    .text_color(cx.theme().danger),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(status),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(subtitle),
-                        )
-                        .when_some(error, |el, error| {
-                            el.child(
-                                v_flex()
-                                    .w_full()
-                                    .max_w(px(380.))
-                                    .gap(px(10.))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_start()
-                                            .gap(px(8.))
-                                            .p_3()
-                                            .rounded_lg()
-                                            .bg(cx.theme().danger.opacity(0.12))
-                                            .border_1()
-                                            .border_color(cx.theme().danger.opacity(0.45))
-                                            .child(
-                                                Icon::new(IconName::CircleAlert)
-                                                    .flex_none()
-                                                    .size(px(16.))
-                                                    .text_color(cx.theme().danger),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().danger)
-                                                    .child(short_text(error, 280)),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .justify_center()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("launch-system-version")
-                                                    .label("重试打开系统版本")
-                                                    .primary()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_system_now(cx)
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("close-launch-view")
-                                                    .label("退出")
-                                                    .on_click(cx.listener(|_, _, _, cx| cx.quit())),
-                                            ),
-                                    ),
-                            )
-                        }),
-                ),
-        )
-        .into_any_element()
 }
 
 fn configure_gpui(cx: &mut App, with_settings_shortcut: bool) {
@@ -3307,29 +3316,24 @@ pub fn run_gui() {
         }
     };
 
-    match gui_install::plan_launch(&current_exe, current_version) {
-        LaunchPlan::RunSystem => open_main_gui(),
-        LaunchPlan::SystemMissing => open_launch_gui(LaunchViewMode::SystemMissing {
-            current_version: current_version.to_string(),
-        }),
+    let initial_launch = match gui_install::plan_launch(&current_exe, current_version) {
+        LaunchPlan::RunSystem => None,
+        LaunchPlan::SystemMissing => Some(LaunchStep::SystemMissing),
         LaunchPlan::UseSystem {
             system_version,
             system_is_newer,
-        } => open_launch_gui(LaunchViewMode::UseSystem {
+        } => Some(LaunchStep::SwitchLoading {
             system_version,
             system_is_newer,
-            current_version: current_version.to_string(),
         }),
         LaunchPlan::UpdateSystem { system_version } => {
-            open_launch_gui(LaunchViewMode::UpdateSystem {
-                system_version,
-                current_version: current_version.to_string(),
-            })
+            Some(LaunchStep::UpdateSystem { system_version })
         }
-    }
+    };
+    open_main_gui(initial_launch);
 }
 
-fn open_main_gui() {
+fn open_main_gui(initial_launch: Option<LaunchStep>) {
     if gui_install::runtime_environment_present() {
         thread::spawn(crate::ensure_services);
     }
@@ -3355,32 +3359,7 @@ fn open_main_gui() {
                 Theme::sync_system_appearance(Some(window), cx);
                 let cmd_tx = cmd_tx.clone();
                 let evt_tx = evt_tx.clone();
-                cx.new(|cx| AppView::new(window, cx, cmd_tx, evt_tx, evt_rx))
-            })
-            .detach_and_log_err(cx);
-        });
-}
-
-fn open_launch_gui(mode: LaunchViewMode) {
-    let (window_size, min_size) = if matches!(mode, LaunchViewMode::UseSystem { .. }) {
-        (size(px(360.), px(220.)), size(px(320.), px(180.)))
-    } else {
-        (size(px(520.), px(420.)), size(px(420.), px(320.)))
-    };
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            configure_gpui(cx, false);
-            let bounds = Bounds::centered(None, window_size, cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some(APP_ID.into()),
-                window_min_size: Some(min_size),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-                cx.new(move |cx| LaunchView::new(window, cx, mode))
+                cx.new(|cx| AppView::new(window, cx, cmd_tx, evt_tx, evt_rx, initial_launch))
             })
             .detach_and_log_err(cx);
         });
