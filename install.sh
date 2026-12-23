@@ -14,7 +14,8 @@ XDB_SHA256="3536000ee9eb3997538cb37a14f90d571979734c48b23b8d548eceac16666273"
 [ "$(uname -m)" = "x86_64" ] || { echo "[ERROR] 仅支持 x86_64 架构" >&2; exit 1; }
 
 if command -v apt-get >/dev/null 2>&1; then
-    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl iproute2 ipset iptables procps libxkbcommon0 libwayland-client0 libfontconfig1 libfreetype6 libvulkan1
+    DEBIAN_FRONTEND=noninteractive apt-get update && \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl iproute2 ipset iptables procps libxkbcommon0 libwayland-client0 libfontconfig1 libfreetype6 libvulkan1
 elif command -v dnf >/dev/null 2>&1; then
     dnf install -y ca-certificates curl iproute ipset iptables procps-ng libxkbcommon wayland-libs-client fontconfig freetype vulkan-loader
 elif command -v pacman >/dev/null 2>&1; then
@@ -24,7 +25,12 @@ elif command -v zypper >/dev/null 2>&1; then
 fi
 
 tmp_dir=$(mktemp -d)
-trap 'rm -rf "$tmp_dir"' 0 HUP INT TERM
+bin_tmp=""
+cleanup() {
+    [ -z "$bin_tmp" ] || rm -f "$bin_tmp"
+    rm -rf "$tmp_dir"
+}
+trap cleanup 0 HUP INT TERM
 
 LEINUX_BIN=""
 if [ -x "$SCRIPT_DIR/leinux" ]; then
@@ -73,7 +79,11 @@ install -Dm644 "$tmp_dir/ipdatacloud_country.xdb" "$BASE/config/ipdatacloud_coun
 install -Dm755 "$ASSETS_DIR/leigod/steamdeck_acc_monitor.sh" "$BASE/steamdeck_acc_monitor.sh"
 install -Dm755 "$ASSETS_DIR/leigod/fake_ps" "$BASE/fake_ps"
 install -Dm755 "$ASSETS_DIR/leigod/leigod_cleanup_net.sh" "$BASE/leigod_cleanup_net.sh"
-install -Dm755 "$LEINUX_BIN" /usr/bin/leinux
+bin_tmp=$(mktemp /usr/bin/.leinux.new.XXXXXX)
+install -Dm755 "$LEINUX_BIN" "$bin_tmp"
+mv -f "$bin_tmp" /usr/bin/leinux
+rm -f "$bin_tmp"
+bin_tmp=""
 ln -sfn leinux /usr/bin/lgd
 install -Dm644 "$ASSETS_DIR/desktop/icons/io.github.asabalazy.leinux.svg" /usr/share/icons/hicolor/scalable/apps/io.github.asabalazy.leinux.svg
 install -Dm644 "$ASSETS_DIR/desktop/icons/io.github.asabalazy.leinux-symbolic.svg" /usr/share/icons/hicolor/symbolic/apps/io.github.asabalazy.leinux-symbolic.svg

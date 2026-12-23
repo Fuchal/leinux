@@ -1,6 +1,6 @@
 [package]
 name = "leinux"
-version = "0.2.37"
+version = "0.2.38"
 edition = "2021"
 description = "Native GPUI GUI, CLI, and daemon for Leigod Accelerator on Linux"
 license = "MIT"

@@ -2,9 +2,11 @@ use std::cmp::Ordering;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const PKEXEC_BIN: &str = "/usr/bin/pkexec";
 const SYSTEM_BINARY: &str = "/usr/bin/leinux";
@@ -19,6 +21,89 @@ echo LEINUX_BIN_UPDATED
 trap - EXIT HUP INT TERM
 systemctl restart leinux.service leinux-core.service
 "#;
+const INSTALL_SCRIPT: &[u8] = include_bytes!("../install.sh");
+const RUNTIME_FILES: &[(&str, &[u8], u32)] = &[
+    (
+        "assets/system/leinux.service",
+        include_bytes!("../assets/system/leinux.service"),
+        0o644,
+    ),
+    (
+        "assets/system/leinux-core.service",
+        include_bytes!("../assets/system/leinux-core.service"),
+        0o644,
+    ),
+    (
+        "assets/system/leinux.default",
+        include_bytes!("../assets/system/leinux.default"),
+        0o644,
+    ),
+    (
+        "assets/system/50-leinux.rules",
+        include_bytes!("../assets/system/50-leinux.rules"),
+        0o644,
+    ),
+    (
+        "assets/leigod/steamdeck_acc_monitor.sh",
+        include_bytes!("../assets/leigod/steamdeck_acc_monitor.sh"),
+        0o755,
+    ),
+    (
+        "assets/leigod/fake_ps",
+        include_bytes!("../assets/leigod/fake_ps"),
+        0o755,
+    ),
+    (
+        "assets/leigod/leigod_cleanup_net.sh",
+        include_bytes!("../assets/leigod/leigod_cleanup_net.sh"),
+        0o755,
+    ),
+    (
+        "assets/leigod/fake_os-release",
+        include_bytes!("../assets/leigod/fake_os-release"),
+        0o644,
+    ),
+    (
+        "assets/leigod/fake_product_name",
+        include_bytes!("../assets/leigod/fake_product_name"),
+        0o644,
+    ),
+    (
+        "assets/leigod/fake_hosts",
+        include_bytes!("../assets/leigod/fake_hosts"),
+        0o644,
+    ),
+    (
+        "assets/leigod/config/acc_version.ini",
+        include_bytes!("../assets/leigod/config/acc_version.ini"),
+        0o644,
+    ),
+    (
+        "assets/leigod/config/accelerator.ini",
+        include_bytes!("../assets/leigod/config/accelerator.ini"),
+        0o644,
+    ),
+    (
+        "assets/leigod/config/new_upgrade_conf.json",
+        include_bytes!("../assets/leigod/config/new_upgrade_conf.json"),
+        0o644,
+    ),
+    (
+        "assets/desktop/io.github.asabalazy.leinux.desktop",
+        include_bytes!("../assets/desktop/io.github.asabalazy.leinux.desktop"),
+        0o644,
+    ),
+    (
+        "assets/desktop/icons/io.github.asabalazy.leinux.svg",
+        include_bytes!("../assets/desktop/icons/io.github.asabalazy.leinux.svg"),
+        0o644,
+    ),
+    (
+        "assets/desktop/icons/io.github.asabalazy.leinux-symbolic.svg",
+        include_bytes!("../assets/desktop/icons/io.github.asabalazy.leinux-symbolic.svg"),
+        0o644,
+    ),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchPlan {
@@ -80,6 +165,120 @@ pub fn exec_system_gui() -> Result<(), String> {
         "启动系统 Leinux 失败（{}）：{error}",
         binary.display()
     ))
+}
+
+pub fn runtime_environment_present() -> bool {
+    Path::new("/opt/leigod/acc-gw.router.amd64").is_file()
+        && Path::new("/opt/leigod/config/ipdatacloud_country.xdb").is_file()
+        && Path::new("/opt/leigod/steamdeck_acc_monitor.sh").is_file()
+        && Path::new("/etc/systemd/system/leinux.service").is_file()
+        && Path::new("/etc/systemd/system/leinux-core.service").is_file()
+}
+
+pub fn install_runtime_environment() -> Result<(), String> {
+    let source = current_binary_source()?;
+    let bundle = create_runtime_install_bundle(&source)?;
+    let script = bundle.join("install.sh");
+    let result = run_pkexec_runtime_install(&pkexec_program(), &script);
+    let _ = fs::remove_dir_all(&bundle);
+    result
+}
+
+fn create_runtime_install_bundle(source: &Path) -> Result<PathBuf, String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = env::temp_dir().join(format!(
+        "leinux-runtime-install-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .map_err(|error| format!("创建运行时安装临时目录失败：{error}"))?;
+
+    let result = (|| -> Result<(), String> {
+        write_bundle_file(&root.join("install.sh"), INSTALL_SCRIPT, 0o644)?;
+        for (relative, bytes, mode) in RUNTIME_FILES {
+            write_bundle_file(&root.join(relative), bytes, *mode)?;
+        }
+        let binary = root.join("leinux");
+        fs::copy(source, &binary)
+            .map_err(|error| format!("复制当前 Leinux 二进制到临时目录失败：{error}"))?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("设置临时二进制权限失败：{error}"))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&root);
+        return Err(error);
+    }
+    Ok(root)
+}
+
+fn write_bundle_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("创建临时目录 {} 失败：{error}", parent.display()))?;
+    }
+    fs::write(path, bytes)
+        .map_err(|error| format!("写入临时文件 {} 失败：{error}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|error| format!("设置临时文件 {} 权限失败：{error}", path.display()))
+}
+
+fn run_pkexec_runtime_install(pkexec: &Path, script: &Path) -> Result<(), String> {
+    let output = Command::new(pkexec)
+        .arg("/bin/sh")
+        .arg(script)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|error| format!("无法启动 pkexec 系统授权：{error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(describe_runtime_install_failure(
+        &stderr,
+        &stdout,
+        output.status.code(),
+    ))
+}
+
+fn describe_runtime_install_failure(stderr: &str, stdout: &str, exit_code: Option<i32>) -> String {
+    let stderr = stderr.trim();
+    let stdout = stdout.trim();
+    let combined = if stderr.is_empty() { stdout } else { stderr };
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("no authentication agent")
+        || lower.contains("could not find a graphical authentication agent")
+    {
+        return "当前会话没有可用的系统授权代理（Polkit agent），无法弹出系统授权窗口".into();
+    }
+    if exit_code == Some(126) || lower.contains("request dismissed") {
+        return "系统授权已取消，运行时环境未安装".into();
+    }
+    if exit_code == Some(127)
+        || lower.contains("not authorized")
+        || lower.contains("authentication failed")
+    {
+        return "系统授权失败或未通过，运行时环境未安装".into();
+    }
+    let detail = combined
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    let detail: String = detail.chars().take(300).collect();
+    if detail.is_empty() {
+        "运行时环境安装失败，请检查网络、包管理器输出或系统日志".into()
+    } else {
+        format!("运行时环境安装失败：{detail}")
+    }
 }
 
 fn system_binary_path() -> PathBuf {
@@ -385,5 +584,59 @@ mod tests {
             describe_pkexec_failure("No authentication agent found", "", Some(127)),
             "当前会话没有可用的系统授权代理（Polkit agent），无法弹出系统授权窗口"
         );
+    }
+
+    #[test]
+    fn runtime_install_bundle_contains_assets_and_current_binary() {
+        let temp = TempDir::new("runtime-bundle");
+        let source = temp.path().join("leinux-source");
+        fs::write(&source, b"runtime test binary").unwrap();
+
+        let bundle = create_runtime_install_bundle(&source).unwrap();
+        assert_eq!(
+            fs::metadata(&bundle).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read(bundle.join("install.sh")).unwrap(), INSTALL_SCRIPT);
+        assert_eq!(
+            fs::read(bundle.join("leinux")).unwrap(),
+            b"runtime test binary"
+        );
+        assert_eq!(
+            fs::metadata(bundle.join("leinux"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        for (relative, bytes, mode) in RUNTIME_FILES {
+            let path = bundle.join(relative);
+            assert_eq!(fs::read(&path).unwrap(), *bytes, "{relative}");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                *mode,
+                "{relative}"
+            );
+        }
+        let _ = fs::remove_dir_all(&bundle);
+    }
+
+    #[test]
+    fn maps_runtime_install_failures() {
+        assert_eq!(
+            describe_runtime_install_failure(
+                "Error executing command as another user: Request dismissed",
+                "",
+                Some(126)
+            ),
+            "系统授权已取消，运行时环境未安装"
+        );
+        assert!(describe_runtime_install_failure(
+            "E: Unable to locate package curl",
+            "",
+            Some(100)
+        )
+        .contains("运行时环境安装失败：E: Unable to locate package curl"));
     }
 }

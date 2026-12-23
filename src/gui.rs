@@ -35,6 +35,7 @@ enum BusyOp {
     LoginPopup,
     RefreshNodes,
     RestartService,
+    RuntimeInstall,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +61,7 @@ struct WorkerTask {
     snapshot_after: bool,
     fetch_apps: bool,
     restart_services: bool,
+    runtime_install: bool,
 }
 
 impl WorkerTask {
@@ -78,6 +80,7 @@ impl WorkerTask {
             snapshot_after: true,
             fetch_apps: false,
             restart_services: false,
+            runtime_install: false,
         }
     }
 
@@ -96,6 +99,7 @@ impl WorkerTask {
             snapshot_after: false,
             fetch_apps: true,
             restart_services: false,
+            runtime_install: false,
         }
     }
 
@@ -114,6 +118,26 @@ impl WorkerTask {
             snapshot_after: false,
             fetch_apps: false,
             restart_services: true,
+            runtime_install: false,
+        }
+    }
+
+    fn install_runtime() -> Self {
+        Self {
+            method: "",
+            path: "",
+            body: Value::Null,
+            timeout_ms: 0,
+            check: CheckMode::None,
+            busy: None,
+            refresh_acct: false,
+            reset_rev: false,
+            ok_toast: None,
+            err_toast: "",
+            snapshot_after: false,
+            fetch_apps: false,
+            restart_services: false,
+            runtime_install: true,
         }
     }
 
@@ -156,6 +180,7 @@ enum WorkerEvent {
     Apps(Box<Value>),
     AppsError(String),
     ServiceRestarted { ok: bool, detail: String },
+    RuntimeInstalled { ok: bool, detail: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -266,6 +291,24 @@ fn run_worker_task(t: WorkerTask, evt_tx: &mpsc::Sender<WorkerEvent>, known_rev:
             let _ = evt_tx.send(WorkerEvent::Toast(msg));
         }
     };
+    if t.runtime_install {
+        let (ok, detail) = match gui_install::install_runtime_environment() {
+            Ok(()) => (true, String::new()),
+            Err(error) => (false, error),
+        };
+        let _ = evt_tx.send(WorkerEvent::RuntimeInstalled { ok, detail });
+        if ok {
+            for _ in 0..20 {
+                if let Some(snap) = fetch_snapshot(*known_rev, false) {
+                    *known_rev = snap.profiles_rev;
+                    let _ = evt_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+        return;
+    }
     if t.restart_services {
         let result = Command::new("systemctl")
             .args([
@@ -595,6 +638,25 @@ impl AppView {
                                         "重启 Leinux 服务失败".to_string()
                                     } else {
                                         format!("重启 Leinux 服务失败：{detail}")
+                                    };
+                                    window.push_notification(Notification::warning(msg), cx);
+                                }
+                                cx.notify();
+                            }
+                            WorkerEvent::RuntimeInstalled { ok, detail } => {
+                                this.clear_busy(BusyOp::RuntimeInstall);
+                                if ok {
+                                    window.push_notification(
+                                        Notification::success("运行时环境安装完成"),
+                                        cx,
+                                    );
+                                    this.send(WorkerTask::get_apps());
+                                } else {
+                                    let detail = short_text(detail.trim(), 180);
+                                    let msg = if detail.is_empty() {
+                                        "安装运行时环境失败".to_string()
+                                    } else {
+                                        format!("安装运行时环境失败：{detail}")
                                     };
                                     window.push_notification(Notification::warning(msg), cx);
                                 }
@@ -1108,6 +1170,15 @@ impl AppView {
         self.send(WorkerTask::restart_services());
     }
 
+    fn install_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy(BusyOp::RuntimeInstall) {
+            return;
+        }
+        self.set_busy(BusyOp::RuntimeInstall, "运行时环境", cx);
+        self.save_app_settings();
+        self.send(WorkerTask::install_runtime());
+    }
+
     fn repair_device(&mut self) {
         self.send(
             WorkerTask::post("/api/device/repair", json!({}), 6000)
@@ -1195,7 +1266,8 @@ impl AppView {
         let can_op = self.connected
             && self.snap.service_active
             && !self.profiles.is_empty()
-            && !self.is_busy(BusyOp::RestartService);
+            && !self.is_busy(BusyOp::RestartService)
+            && !self.is_busy(BusyOp::RuntimeInstall);
 
         let (title, sub, active, btn_label, btn_loading, btn_enabled, btn_danger) = if busy_start {
             (
@@ -2047,6 +2119,13 @@ impl AppView {
         let login_busy = self.is_busy(BusyOp::LoginPopup);
         let refresh_busy = self.is_busy(BusyOp::RefreshNodes);
         let restart_busy = self.is_busy(BusyOp::RestartService);
+        let runtime_busy = self.is_busy(BusyOp::RuntimeInstall);
+        let runtime_present = gui_install::runtime_environment_present();
+        let runtime_subtitle = if runtime_present {
+            "已检测到 /opt/leigod 与系统服务；可重新安装或修复雷神核心、systemd 服务、Polkit 规则和系统库（会短暂断开当前加速）"
+        } else {
+            "安装 /opt/leigod 核心组件、systemd 服务、Polkit 规则和所需系统库（需要网络与管理员授权）"
+        };
 
         let login_btn = Button::new("login-browser")
             .label(if login_busy {
@@ -2201,6 +2280,24 @@ impl AppView {
                 cx,
             ));
 
+        let runtime_section =
+            section_card(cx)
+                .child(card_title("运行时环境", cx))
+                .child(action_row(
+                    "安装 / 修复运行时依赖",
+                    runtime_subtitle,
+                    Button::new("install-runtime-env")
+                        .label(if runtime_busy {
+                            "安装中…"
+                        } else {
+                            "系统授权安装"
+                        })
+                        .loading(runtime_busy)
+                        .disabled(runtime_busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.install_runtime(cx))),
+                    cx,
+                ));
+
         let version_text = if self.snap.version.is_empty() {
             format!("Leinux {} · 雷神核心 —", env!("CARGO_PKG_VERSION"))
         } else {
@@ -2236,6 +2333,7 @@ impl AppView {
                             .child(card_title("网络", cx))
                             .child(dns_section),
                     )
+                    .child(runtime_section)
                     .child(maintenance)
                     .child(
                         v_flex()
