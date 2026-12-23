@@ -14,6 +14,7 @@ use gpui_kit::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::env;
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,9 +54,9 @@ struct WorkerTask {
     reset_rev: bool,
     ok_toast: Option<String>,
     err_toast: &'static str,
-    wait_ms: u64,
     snapshot_after: bool,
     fetch_apps: bool,
+    restart_services: bool,
 }
 
 impl WorkerTask {
@@ -71,9 +72,9 @@ impl WorkerTask {
             reset_rev: false,
             ok_toast: None,
             err_toast: "",
-            wait_ms: 0,
             snapshot_after: true,
             fetch_apps: false,
+            restart_services: false,
         }
     }
 
@@ -89,9 +90,27 @@ impl WorkerTask {
             reset_rev: false,
             ok_toast: None,
             err_toast: "",
-            wait_ms: 0,
             snapshot_after: false,
             fetch_apps: true,
+            restart_services: false,
+        }
+    }
+
+    fn restart_services() -> Self {
+        Self {
+            method: "",
+            path: "",
+            body: Value::Null,
+            timeout_ms: 0,
+            check: CheckMode::None,
+            busy: None,
+            refresh_acct: false,
+            reset_rev: false,
+            ok_toast: None,
+            err_toast: "",
+            snapshot_after: false,
+            fetch_apps: false,
+            restart_services: true,
         }
     }
 
@@ -125,11 +144,6 @@ impl WorkerTask {
         self.snapshot_after = false;
         self
     }
-
-    fn wait(mut self, ms: u64) -> Self {
-        self.wait_ms = ms;
-        self
-    }
 }
 
 enum WorkerEvent {
@@ -137,6 +151,7 @@ enum WorkerEvent {
     Toast(String),
     ClearBusy(BusyOp),
     Apps(Box<Value>),
+    ServiceRestarted { ok: bool, detail: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,6 +259,36 @@ fn run_worker_task(t: WorkerTask, evt_tx: &mpsc::Sender<WorkerEvent>, known_rev:
             let _ = evt_tx.send(WorkerEvent::Toast(msg));
         }
     };
+    if t.restart_services {
+        let result = Command::new("systemctl")
+            .args([
+                "--no-ask-password",
+                "restart",
+                crate::DAEMON_SERVICE,
+                crate::CORE_SERVICE,
+            ])
+            .output();
+        let (ok, detail) = match result {
+            Ok(out) if out.status.success() => (true, String::new()),
+            Ok(out) => (
+                false,
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ),
+            Err(e) => (false, e.to_string()),
+        };
+        let _ = evt_tx.send(WorkerEvent::ServiceRestarted { ok, detail });
+        if ok {
+            for _ in 0..20 {
+                if let Some(snap) = fetch_snapshot(*known_rev, false) {
+                    *known_rev = snap.profiles_rev;
+                    let _ = evt_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+        return;
+    }
     let resp = http_request(
         t.method,
         t.path,
@@ -259,9 +304,6 @@ fn run_worker_task(t: WorkerTask, evt_tx: &mpsc::Sender<WorkerEvent>, known_rev:
             let _ = evt_tx.send(WorkerEvent::Apps(Box::new(v)));
         }
         return;
-    }
-    if t.wait_ms > 0 {
-        thread::sleep(Duration::from_millis(t.wait_ms));
     }
     match (t.check, resp) {
         (CheckMode::None, _) => {
@@ -526,6 +568,25 @@ impl AppView {
                             }
                             WorkerEvent::ClearBusy(op) => this.clear_busy(op),
                             WorkerEvent::Apps(v) => this.apply_apps(*v, cx),
+                            WorkerEvent::ServiceRestarted { ok, detail } => {
+                                this.clear_busy(BusyOp::RestartService);
+                                if ok {
+                                    window.push_notification(
+                                        Notification::success("Leinux 服务已重启"),
+                                        cx,
+                                    );
+                                    this.send(WorkerTask::get_apps());
+                                } else {
+                                    let detail = short_text(detail.trim(), 160);
+                                    let msg = if detail.is_empty() {
+                                        "重启 Leinux 服务失败".to_string()
+                                    } else {
+                                        format!("重启 Leinux 服务失败：{detail}")
+                                    };
+                                    window.push_notification(Notification::warning(msg), cx);
+                                }
+                                cx.notify();
+                            }
                         }
                     }
                     if had_events || (tick_notify && this.started_at.is_some()) {
@@ -934,6 +995,9 @@ impl AppView {
 
     fn on_main_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_acc = self.snap.is_accelerating;
+        if self.is_busy(BusyOp::RestartService) {
+            return;
+        }
         if !is_acc && self.accel_scope == AccelScope::Apps && self.selected_apps.is_empty() {
             self.open_apps_page(window, cx);
             window.push_notification(Notification::info("请先选择要加速的应用"), cx);
@@ -1002,14 +1066,13 @@ impl AppView {
     }
 
     fn restart_service(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy(BusyOp::RestartService) {
+            return;
+        }
         self.set_busy(BusyOp::RestartService, "", cx);
-        self.send(
-            WorkerTask::post("/api/service-restart", json!({}), 10000)
-                .busy(BusyOp::RestartService)
-                .acct()
-                .wait(800)
-                .ok("加速守护服务已重启"),
-        );
+        // Persist any pending whitelist/scope change before the daemon goes down.
+        self.save_app_settings();
+        self.send(WorkerTask::restart_services());
     }
 
     fn repair_device(&mut self) {
@@ -1096,7 +1159,10 @@ impl AppView {
     fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy_start = self.is_busy(BusyOp::Starting);
         let busy_stop = self.is_busy(BusyOp::Stopping);
-        let can_op = self.connected && self.snap.service_active && !self.profiles.is_empty();
+        let can_op = self.connected
+            && self.snap.service_active
+            && !self.profiles.is_empty()
+            && !self.is_busy(BusyOp::RestartService);
 
         let (title, sub, active, btn_label, btn_loading, btn_enabled, btn_danger) = if busy_start {
             (
@@ -2047,8 +2113,8 @@ impl AppView {
                 cx,
             ))
             .child(action_row(
-                "重启守护服务",
-                "重启 leinux-core 核心服务",
+                "重启 Leinux 服务",
+                "重启守护 daemon 与核心服务，无需重启系统（会断开当前加速）",
                 Button::new("restart-service")
                     .label(if restart_busy {
                         "重启中…"

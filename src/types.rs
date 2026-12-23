@@ -202,3 +202,26 @@ pub fn canonical_geo_keys(area: &str) -> Vec<String> {
     let low = area.trim().to_lowercase();
     if matches!(low.as_str(), "my" | "vn" | "arg") { vec![low.clone(), low.to_uppercase()] } else { vec![low] }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_account_config_accel_apps_roundtrip_and_defaults() {
+        let legacy: AccountConfig =
+            serde_json::from_str(r#"{"account_token":"token","last_area":"asia"}"#).unwrap();
+        assert_eq!(legacy.accel_scope, "global");
+        assert!(legacy.accelerated_apps.is_empty());
+
+        let mut cfg = legacy;
+        cfg.accel_scope = "apps".into();
+        cfg.accelerated_apps = vec!["capy-launcher.exe".into(), "WowClassic.exe".into()];
+
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: AccountConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.accel_scope, "apps");
+        assert_eq!(decoded.accelerated_apps, cfg.accelerated_apps);
+        assert_eq!(decoded.last_area, "asia");
+    }
+}
