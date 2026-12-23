@@ -1,7 +1,9 @@
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -130,6 +132,18 @@ pub enum LaunchPlan {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeStatus {
+    Current {
+        version: String,
+    },
+    Missing,
+    Outdated {
+        installed: String,
+        available: String,
+    },
+}
+
 pub fn plan_launch(current_exe: &Path, current_version: &str) -> LaunchPlan {
     plan_launch_for_system(current_exe, current_version, &system_binary_path())
 }
@@ -180,11 +194,141 @@ pub fn exec_system_gui() -> Result<(), String> {
 }
 
 pub fn runtime_environment_present() -> bool {
-    Path::new("/opt/leigod/acc-gw.router.amd64").is_file()
-        && Path::new("/opt/leigod/config/ipdatacloud_country.xdb").is_file()
-        && Path::new("/opt/leigod/steamdeck_acc_monitor.sh").is_file()
-        && Path::new("/etc/systemd/system/leinux.service").is_file()
-        && Path::new("/etc/systemd/system/leinux-core.service").is_file()
+    let (base, systemd) = runtime_root_paths();
+    required_runtime_files_present(&base, &systemd)
+}
+
+pub fn runtime_environment_status() -> RuntimeStatus {
+    let (base, systemd) = runtime_root_paths();
+    runtime_status_at(
+        &base,
+        &systemd,
+        &embedded_runtime_version(),
+        &embedded_install_hash("BIN_SHA256"),
+        &embedded_install_hash("XDB_SHA256"),
+    )
+}
+
+fn runtime_root_paths() -> (PathBuf, PathBuf) {
+    #[cfg(debug_assertions)]
+    {
+        let base = env::var_os("LEINUX_RUNTIME_BASE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/opt/leigod"));
+        let systemd = env::var_os("LEINUX_RUNTIME_SYSTEMD_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/systemd/system"));
+        (base, systemd)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        (
+            PathBuf::from("/opt/leigod"),
+            PathBuf::from("/etc/systemd/system"),
+        )
+    }
+}
+
+pub fn embedded_runtime_version() -> String {
+    parse_ini_version(include_str!("../assets/leigod/config/acc_version.ini"))
+        .unwrap_or_else(|| "0.0.0.0".to_string())
+}
+
+fn required_runtime_files_present(base: &Path, systemd_dir: &Path) -> bool {
+    base.join("acc-gw.router.amd64").is_file()
+        && base.join("config/ipdatacloud_country.xdb").is_file()
+        && base.join("config/acc_version.ini").is_file()
+        && base.join("steamdeck_acc_monitor.sh").is_file()
+        && systemd_dir.join("leinux.service").is_file()
+        && systemd_dir.join("leinux-core.service").is_file()
+}
+
+fn runtime_status_at(
+    base: &Path,
+    systemd_dir: &Path,
+    available_version: &str,
+    core_hash: &str,
+    xdb_hash: &str,
+) -> RuntimeStatus {
+    if !required_runtime_files_present(base, systemd_dir) {
+        return RuntimeStatus::Missing;
+    }
+    let available = available_version.trim().to_string();
+    let installed = fs::read_to_string(base.join("config/acc_version.ini"))
+        .ok()
+        .and_then(|text| parse_ini_version(&text));
+    let hashes_match = !core_hash.is_empty()
+        && !xdb_hash.is_empty()
+        && sha256_file(&base.join("acc-gw.router.amd64"))
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(core_hash))
+        && sha256_file(&base.join("config/ipdatacloud_country.xdb"))
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(xdb_hash));
+    if let Some(installed) = installed {
+        return match version_cmp(&installed, &available) {
+            Ordering::Greater => RuntimeStatus::Current { version: installed },
+            Ordering::Less => RuntimeStatus::Outdated {
+                installed,
+                available,
+            },
+            Ordering::Equal if hashes_match => RuntimeStatus::Current { version: installed },
+            Ordering::Equal => RuntimeStatus::Outdated {
+                installed,
+                available,
+            },
+        };
+    }
+    if hashes_match {
+        RuntimeStatus::Current { version: available }
+    } else {
+        RuntimeStatus::Outdated {
+            installed: "未知".into(),
+            available,
+        }
+    }
+}
+
+fn parse_ini_version(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("version=")?.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+fn embedded_install_hash(name: &str) -> String {
+    let script = std::str::from_utf8(INSTALL_SCRIPT).unwrap_or("");
+    script
+        .lines()
+        .find_map(|line| {
+            let value = line.trim().strip_prefix(name)?.strip_prefix('=')?;
+            Some(value.trim().trim_matches(['"', '\'']).to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(hex_encode(&hasher.finalize()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
 }
 
 pub fn install_runtime_environment() -> Result<(), String> {
@@ -748,5 +892,111 @@ mod tests {
             describe_runtime_uninstall_failure("failed to stop leinux.service", "", Some(1))
                 .contains("卸载运行时依赖失败：failed to stop leinux.service")
         );
+    }
+
+    fn setup_runtime_fixture(
+        root: &Path,
+        version: &str,
+        core: &[u8],
+        xdb: &[u8],
+    ) -> (PathBuf, PathBuf, String, String) {
+        let base = root.join("opt/leigod");
+        let systemd = root.join("etc/systemd/system");
+        fs::create_dir_all(base.join("config")).unwrap();
+        fs::create_dir_all(&systemd).unwrap();
+        fs::write(base.join("acc-gw.router.amd64"), core).unwrap();
+        fs::write(base.join("config/ipdatacloud_country.xdb"), xdb).unwrap();
+        fs::write(base.join("steamdeck_acc_monitor.sh"), b"#!/bin/sh\n").unwrap();
+        fs::write(
+            base.join("config/acc_version.ini"),
+            format!("[info]\nversion={version}\n"),
+        )
+        .unwrap();
+        fs::write(systemd.join("leinux.service"), b"unit").unwrap();
+        fs::write(systemd.join("leinux-core.service"), b"unit").unwrap();
+        (
+            base,
+            systemd,
+            hex_encode(&Sha256::digest(core)),
+            hex_encode(&Sha256::digest(xdb)),
+        )
+    }
+
+    #[test]
+    fn detects_missing_current_outdated_and_newer_runtime() {
+        let temp = TempDir::new("runtime-status");
+        let missing = runtime_status_at(
+            &temp.path().join("missing"),
+            &temp.path().join("missing-units"),
+            "1.3.0.02",
+            "abc",
+            "def",
+        );
+        assert_eq!(missing, RuntimeStatus::Missing);
+
+        let fixture = temp.path().join("current");
+        let (base, systemd, core_hash, xdb_hash) =
+            setup_runtime_fixture(&fixture, "1.3.0.02", b"core-v1", b"xdb-v1");
+        assert_eq!(
+            runtime_status_at(&base, &systemd, "1.3.0.02", &core_hash, &xdb_hash),
+            RuntimeStatus::Current {
+                version: "1.3.0.02".into()
+            }
+        );
+
+        fs::write(
+            base.join("config/acc_version.ini"),
+            "[info]\nversion=1.2.9\n",
+        )
+        .unwrap();
+        assert_eq!(
+            runtime_status_at(&base, &systemd, "1.3.0.02", &core_hash, &xdb_hash),
+            RuntimeStatus::Outdated {
+                installed: "1.2.9".into(),
+                available: "1.3.0.02".into()
+            }
+        );
+
+        let fixture = temp.path().join("outdated-hash");
+        let (base, systemd, core_hash, xdb_hash) =
+            setup_runtime_fixture(&fixture, "1.3.0.02", b"core-new", b"xdb-new");
+        assert_eq!(
+            runtime_status_at(
+                &base,
+                &systemd,
+                "1.3.0.02",
+                &hex_encode(&Sha256::digest(b"core-old")),
+                &xdb_hash
+            ),
+            RuntimeStatus::Outdated {
+                installed: "1.3.0.02".into(),
+                available: "1.3.0.02".into()
+            }
+        );
+        assert_eq!(
+            runtime_status_at(&base, &systemd, "1.3.0.02", &core_hash, &xdb_hash),
+            RuntimeStatus::Current {
+                version: "1.3.0.02".into()
+            }
+        );
+
+        fs::write(
+            base.join("config/acc_version.ini"),
+            "[info]\nversion=1.4.0.00\n",
+        )
+        .unwrap();
+        assert_eq!(
+            runtime_status_at(&base, &systemd, "1.3.0.02", "mismatch", "mismatch"),
+            RuntimeStatus::Current {
+                version: "1.4.0.00".into()
+            }
+        );
+    }
+
+    #[test]
+    fn embedded_runtime_metadata_is_present() {
+        assert!(!embedded_runtime_version().is_empty());
+        assert_eq!(embedded_install_hash("BIN_SHA256").len(), 64);
+        assert_eq!(embedded_install_hash("XDB_SHA256").len(), 64);
     }
 }

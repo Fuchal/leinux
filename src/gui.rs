@@ -1,4 +1,4 @@
-use crate::gui_install::{self, LaunchPlan};
+use crate::gui_install::{self, LaunchPlan, RuntimeStatus};
 use crate::http_request;
 use crate::login::{has_login_browser, run_browser_login_popup};
 use crate::types::{AccountSnapshot, DaemonSnapshot, ProfileSummary, RunningApp, CONTINENT_ORDER};
@@ -262,6 +262,10 @@ struct AppView {
     account: AccountSnapshot,
     connected: bool,
     runtime_present: bool,
+    runtime_status: Option<RuntimeStatus>,
+    runtime_loading: bool,
+    runtime_prompt: Option<RuntimeStatus>,
+    runtime_prompt_error: Option<String>,
     runtime_uninstall_pending: bool,
     selected_area: String,
 
@@ -684,6 +688,12 @@ impl AppView {
                                 this.clear_busy(BusyOp::RuntimeInstall);
                                 if ok {
                                     this.runtime_present = true;
+                                    this.runtime_status = Some(RuntimeStatus::Current {
+                                        version: gui_install::embedded_runtime_version(),
+                                    });
+                                    this.runtime_loading = false;
+                                    this.runtime_prompt = None;
+                                    this.runtime_prompt_error = None;
                                     this.runtime_uninstall_pending = false;
                                     window.push_notification(
                                         Notification::success("运行时环境安装完成"),
@@ -691,6 +701,9 @@ impl AppView {
                                     );
                                     this.send(WorkerTask::get_apps());
                                 } else {
+                                    if this.runtime_prompt.is_some() {
+                                        this.runtime_prompt_error = Some(detail.clone());
+                                    }
                                     let detail = short_text(detail.trim(), 180);
                                     let msg = if detail.is_empty() {
                                         "安装运行时环境失败".to_string()
@@ -705,6 +718,10 @@ impl AppView {
                                 this.clear_busy(BusyOp::RuntimeUninstall);
                                 if ok {
                                     this.runtime_present = false;
+                                    this.runtime_status = Some(RuntimeStatus::Missing);
+                                    this.runtime_loading = false;
+                                    this.runtime_prompt = None;
+                                    this.runtime_prompt_error = None;
                                     this.runtime_uninstall_pending = false;
                                     this.connected = false;
                                     this.snap.service_active = false;
@@ -741,6 +758,26 @@ impl AppView {
         })
         .detach();
 
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let status = cx
+                .background_executor()
+                .spawn(async { gui_install::runtime_environment_status() })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.runtime_loading = false;
+                this.runtime_present = !matches!(&status, RuntimeStatus::Missing);
+                this.runtime_status = Some(status.clone());
+                if !matches!(&status, RuntimeStatus::Current { .. }) {
+                    this.runtime_prompt = Some(status);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
         let view = Self {
             cmd_tx,
             evt_tx,
@@ -756,6 +793,10 @@ impl AppView {
             account: AccountSnapshot::default(),
             connected: false,
             runtime_present: gui_install::runtime_environment_present(),
+            runtime_status: None,
+            runtime_loading: true,
+            runtime_prompt: None,
+            runtime_prompt_error: None,
             runtime_uninstall_pending: false,
             selected_area: String::new(),
             region_search,
@@ -1425,6 +1466,8 @@ impl AppView {
         } else {
             let (title, sub) = if !self.runtime_present {
                 ("运行时未安装", "请在首选项 → 运行时环境中安装依赖")
+            } else if matches!(self.runtime_status, Some(RuntimeStatus::Outdated { .. })) {
+                ("运行时需更新", "可在首选项 → 运行时环境中更新依赖")
             } else if !self.connected {
                 ("正在连接服务…", "非官方的雷神加速器 Linux 客户端")
             } else if self.snap.service_active {
@@ -2224,10 +2267,15 @@ impl AppView {
         let runtime_busy = self.is_busy(BusyOp::RuntimeInstall);
         let runtime_uninstall_busy = self.is_busy(BusyOp::RuntimeUninstall);
         let runtime_present = self.runtime_present;
-        let runtime_subtitle = if runtime_present {
-            "已检测到 /opt/leigod 与系统服务；可重新安装或修复雷神核心、systemd 服务、Polkit 规则和系统库（会短暂断开当前加速）"
-        } else {
-            "安装 /opt/leigod 核心组件、systemd 服务、Polkit 规则和所需系统库（需要网络与管理员授权）"
+        let runtime_subtitle = match &self.runtime_status {
+            Some(RuntimeStatus::Outdated {
+                installed,
+                available,
+            }) => format!(
+                "当前运行时版本 {installed} 可更新到 {available}；点击“系统授权安装”下载更新并修复服务"
+            ),
+            _ if runtime_present => "已检测到 /opt/leigod 与系统服务；可重新安装或修复雷神核心、systemd 服务、Polkit 规则和系统库（会短暂断开当前加速）".to_string(),
+            _ => "安装 /opt/leigod 核心组件、systemd 服务、Polkit 规则和所需系统库（需要网络与管理员授权）".to_string(),
         };
 
         let login_btn = Button::new("login-browser")
@@ -2520,14 +2568,223 @@ impl AppView {
                     ),
             )
     }
+
+    fn render_runtime_checking(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("runtime-checking-overlay")
+            .test_support()
+            .role(Role::Label)
+            .aria_label("正在检查运行时环境")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .items_center()
+            .justify_center()
+            .bg(cx.theme().background)
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        h_flex()
+                            .size(px(44.))
+                            .items_center()
+                            .justify_center()
+                            .rounded_lg()
+                            .bg(cx.theme().primary.opacity(0.12))
+                            .child(Spinner::new().with_size(px(26.)).color(cx.theme().primary)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("正在检查运行时环境…"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("正在确认 /opt/leigod 与系统服务状态"),
+                    ),
+            )
+    }
+
+    fn render_runtime_prompt(
+        &self,
+        status: &RuntimeStatus,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let busy = self.is_busy(BusyOp::RuntimeInstall);
+        let (title, description, action_label) = match status {
+            RuntimeStatus::Missing => (
+                "运行时环境未安装",
+                "未检测到完整的 /opt/leigod 运行时环境。是否现在下载并安装？安装需要网络和管理员授权。".to_string(),
+                "下载并安装",
+            ),
+            RuntimeStatus::Outdated {
+                installed,
+                available,
+            } => (
+                "发现新版运行时环境",
+                format!(
+                    "当前运行时版本为 {installed}，Leinux {} 内置的运行时版本为 {available}。是否现在下载并更新？更新需要网络和管理员授权。",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                "下载并更新",
+            ),
+            RuntimeStatus::Current { .. } => unreachable!(),
+        };
+        let error = self.runtime_prompt_error.as_deref();
+        let button_label = if busy {
+            "正在下载安装…"
+        } else {
+            action_label
+        };
+
+        v_flex()
+            .id("runtime-startup-prompt")
+            .test_support()
+            .role(Role::Dialog)
+            .aria_label(title.to_string())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .items_center()
+            .justify_center()
+            .px(px(16.))
+            .bg(cx.theme().overlay)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(480.))
+                    .p_5()
+                    .gap(px(12.))
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .size(px(38.))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_lg()
+                                    .bg(cx.theme().primary.opacity(0.14))
+                                    .child(
+                                        Icon::new(IconName::HardDrive)
+                                            .size(px(20.))
+                                            .text_color(cx.theme().primary),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(description),
+                                    ),
+                            ),
+                    )
+                    .when(busy, |el| {
+                        el.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(Spinner::new().with_size(px(18.)).color(cx.theme().primary))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("正在等待系统授权并下载安装运行时环境…"),
+                                ),
+                        )
+                    })
+                    .when_some(error, |el, error| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .items_start()
+                                .gap(px(8.))
+                                .p_3()
+                                .rounded_lg()
+                                .bg(cx.theme().danger.opacity(0.12))
+                                .border_1()
+                                .border_color(cx.theme().danger.opacity(0.45))
+                                .child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .flex_none()
+                                        .size(px(18.))
+                                        .text_color(cx.theme().danger),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child(short_text(error, 300)),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("skip-runtime-startup")
+                                    .label("稍后")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.runtime_prompt = None;
+                                        this.runtime_prompt_error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("install-runtime-startup")
+                                    .label(button_label)
+                                    .primary()
+                                    .loading(busy)
+                                    .disabled(busy)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.install_runtime(cx)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
+        let runtime_overlay = if self.runtime_loading {
+            Some(self.render_runtime_checking(cx).into_any_element())
+        } else {
+            self.runtime_prompt
+                .clone()
+                .map(|status| self.render_runtime_prompt(&status, cx).into_any_element())
+        };
         v_flex()
             .size_full()
+            .relative()
             .bg(bg)
             .text_color(fg)
             .track_focus(&self.focus_handle)
@@ -2548,6 +2805,7 @@ impl Render for AppView {
                 Page::Apps => self.render_apps(cx).into_any_element(),
                 Page::Settings => self.render_settings(cx).into_any_element(),
             })
+            .when_some(runtime_overlay, |el, overlay| el.child(overlay))
     }
 }
 
@@ -3072,7 +3330,9 @@ pub fn run_gui() {
 }
 
 fn open_main_gui() {
-    crate::ensure_services();
+    if gui_install::runtime_environment_present() {
+        thread::spawn(crate::ensure_services);
+    }
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (evt_tx, evt_rx) = mpsc::channel();
     spawn_worker(cmd_rx, evt_tx.clone());
